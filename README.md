@@ -6,6 +6,10 @@ Find a running window, launch an app or search a folder from one native Windows 
 
 **Experimental Windows x64 preview.** The long-term goal is a complete desktop shell. Today the app runs alongside Explorer. Closing it removes the extra bars. It leaves your sign-in shell, startup list, existing taskbar and Windows pins in place.
 
+**[Download Preview 1 for Windows x64](https://github.com/olekspa/rattle-windows-desktop/releases/download/v0.1.0-preview.1/Rattle-Desktop-preview.zip)** · [Release notes and checksums](https://github.com/olekspa/rattle-windows-desktop/releases/tag/v0.1.0-preview.1)
+
+Choose **Extract All**, open the extracted **Rattle Desktop** folder and double-click **Rattle Desktop.exe**. Keep the two companion files beside it. The preview is unsigned. No installer, compiler or Python installation is needed.
+
 ![Rattle Desktop showing a gallery of sample files with a preview and shortlist](docs/images/gallery.png)
 
 [Using the desktop](docs/USAGE.md) · [Build and tests](docs/BUILD.md) · [How it works](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md)
