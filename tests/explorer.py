@@ -79,8 +79,7 @@ def fixture(folder):
 
 
 def observed_bytes(path):
-    # The app atomically replaces its preference. Share delete access so a
-    # concurrent observation cannot block the rename or leave a stale setting.
+    # A duplicate may still be in progress when its destination first appears.
     try:
         handle=win32file.CreateFile(str(path),c.GENERIC_READ,
                                     c.FILE_SHARE_READ|c.FILE_SHARE_WRITE|c.FILE_SHARE_DELETE,
@@ -94,11 +93,23 @@ def observed_bytes(path):
         raise
 
 
+def check_appearance(frame, folder, value):
+    # Do not poll the destination during MoveFileExW. Even a FILE_SHARE_DELETE
+    # reader can prevent replacement. Wait for the new caption and let the UI
+    # thread finish the command before opening the file once.
+    expected = "Light mode" if value == b"D" else "Dark mode"
+    wait(lambda:caption(gui.GetDlgItem(frame,65))==expected)
+    gui.SendMessage(frame,c.WM_NULL,0,0)
+    assert (folder/"appearance-v1.dat").read_bytes()==value
+
+
 def check_explorer_start(folder):
     p=sp.Popen([folder/EXE.name,"--explorer"],cwd=folder,creationflags=sp.CREATE_NO_WINDOW)
     h=None
     try:
         h=wait(lambda:window(p))
+        # The host creates the frame before its controls and shows it after layout.
+        wait(lambda:gui.IsWindowVisible(h))
         box=gui.GetDlgItem(h,21)
         wait(lambda:gui.IsWindowVisible(box) and not gui.IsWindowVisible(gui.GetDlgItem(h,36))
              and 1<=gui.SendMessage(box,c.LB_GETCOUNT,0,0)<=7 and item(box,0)=="Desktop")
@@ -123,7 +134,7 @@ def check_guard(folder, crash_loop=False):
         if not crash_loop:
             wait(lambda:caption(gui.GetDlgItem(h,65))=="Dark mode")
             click(h,65)
-            wait(lambda:observed_bytes(folder/"appearance-v1.dat")==b"D")
+            check_appearance(h,folder,b"D")
         first.kill()
         first.wait(4)
         second = wait(lambda: next((p for p in parent.children() if p.pid != first.pid), None))
@@ -160,7 +171,8 @@ def check_ui(folder, large):
             gui.SendMessage(edit,c.WM_SETTEXT,0,text)
             gui.PostMessage(frame,c.WM_NULL,0,0)
         click(frame,12)
-        wait(lambda: count() and item(box,0)=="Portable files")
+        wait(lambda: count() and item(box,0)=="Portable files"
+             and gui.SendMessage(box,c.LB_GETCURSEL,0,0)==0)
         key(c.VK_RETURN)
         if large:
             wait(lambda:count()==10 and item(box,0)=="Collection 0")
@@ -240,8 +252,7 @@ def check_ui(folder, large):
         capture(frame,"explorer-light")
         assert count()==15 and item(box,0)=="Brand assets"
         key(c.VK_F11)
-        wait(lambda:caption(theme)=="Light mode")
-        wait(lambda:observed_bytes(folder/"appearance-v1.dat")==b"D")
+        check_appearance(frame,folder,b"D")
         # Clicking the heading opens the same location editor as Ctrl+L.
         scale=user.GetDpiForWindow(frame)/96
         def address(path):
@@ -296,7 +307,7 @@ def check_ui(folder, large):
         assert not gui.IsWindowVisible(gui.GetDlgItem(frame,53))
         assert not gui.IsWindowVisible(gui.GetDlgItem(frame,63))
         click(frame,65)
-        wait(lambda:observed_bytes(folder/"appearance-v1.dat")==b"L")
+        check_appearance(frame,folder,b"L")
         return dict(dark_default=True, live_theme_switch=True, restart_theme=True, history=True, address=True, recursive=True, sort_buttons=True, clear=True,
                     duplicate=True, collision_preserved=True, compact=True)
     finally:
