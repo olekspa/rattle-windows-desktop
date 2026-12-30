@@ -12,7 +12,7 @@ Find a running window, launch an app or search a folder from one native Windows 
 
 ## Build and run
 
-Use Windows 11 x64, Python 3.12 x64 and Visual Studio 2022 or its Build Tools with **Desktop development with C++**, the x64 MSVC tools and a Windows SDK with C++/WinRT headers. Run in PowerShell from a local folder.
+Use Windows 11 x64, Python 3.12 x64 and Visual Studio 2022 or later (the Build Tools edition works too) with **Desktop development with C++**, the x64 MSVC tools and a Windows SDK with C++/WinRT headers. Run in PowerShell from a local folder.
 
 ```powershell
 git clone https://github.com/olekspa/rattle-windows-desktop.git

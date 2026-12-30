@@ -1,6 +1,6 @@
 # Build and test on Windows x64
 
-Install Python 3.12 x64 and Visual Studio 2022 or its Build Tools. Select **Desktop development with C++**, the x64 compiler and a Windows SDK with the C++/WinRT headers. Open PowerShell in the extracted source or repository root. Keep the path short enough for traditional Windows paths.
+Install Python 3.12 x64 and Visual Studio 2022 or later (the Build Tools edition works too). Select **Desktop development with C++**, the x64 compiler and a Windows SDK with the C++/WinRT headers. Open PowerShell in the extracted source or repository root. Keep the path short enough for traditional Windows paths.
 
 ## Build
 
@@ -9,7 +9,7 @@ python -B build.py
 & '.\build\Rattle Desktop.exe' --explorer
 ```
 
-The build looks for an x64 Developer Command Prompt or the latest compatible installation through `vswhere.exe`. It compiles the C17 and C++17 host with MSVC and links both Rattle programs against it. The three runtime files must stay together. Quit any running copy from this directory before rebuilding.
+The build looks for an x64 Developer Command Prompt or the latest compatible installation through `vswhere.exe`. It compiles the C17 and C++20 host with MSVC and links both Rattle programs against it. The three runtime files must stay together. Quit any running copy from this directory before rebuilding.
 
 The first run of [toolchain.py](../toolchain.py) downloads [Rattle-Windows-x64-v0.1.0-preview.1.zip](https://github.com/olekspa/rattle-windows-compiler/releases/download/v0.1.0-preview.1/Rattle-Windows-x64-v0.1.0-preview.1.zip) into `.tools`. The expected archive SHA-256 is `88e0e10a68ed05d95655baf5d0835b70a345d5e27f168d49a8d77be9abff5c4b`. For an offline build, place the same ZIP in `.tools` first. The build checks the pinned manifest and every extracted file before using the kit. If verification fails, move the damaged cache aside and restore a clean copy.
 
