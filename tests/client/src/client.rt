@@ -1,0 +1,402 @@
+#![dialect(Rust)]
+// Headless Rattle folder browser client for the desktop folder backend.
+// Strictly separates pure Rattle state (`state.rt`) from Win32 pipe transport (`folder_pipe.dll`).
+//
+// Command protocol on stdin (one UTF-8 line per command; responses written as JSON lines on stdout):
+//   SPAWN <budget> <slots> <ttl_ms> <watch_buf> <page_size> <exe_path>
+//   OPEN <path>
+//   OPENGEN <gen> <path>
+//   OPEN_NOSTALE <path>
+//   CANCEL
+//   RETRY
+//   BACK
+//   PAGEDOWN
+//   PAGEUP
+//   DRAIN_ONE
+//   DRAIN_UNTIL_IDLE
+//   DRAIN_UNTIL_PREVIEW
+//   SET_STALE_BUG <0|1>
+//   STATE
+//   QUIT
+mod state;
+
+use std::io::{self, BufRead, Write};
+use std::time::Instant;
+use state::{
+    BackendEvent, EventOutcome, FolderBrowser, OutCmd, RowKind,
+};
+
+unsafe extern "C" {
+    fn folder_pipe_spawn(
+        exe_utf8: *const u8,
+        exe_len: u32,
+        budget: u32,
+        slots: u32,
+        ttl_ms: u32,
+        watch_buf: u32,
+    ) -> i32;
+    fn folder_pipe_send(op: u8, x: u32, y: u32, extra: *const u8, extra_len: u32) -> i32;
+    fn folder_pipe_recv(
+        header11: *mut u64,
+        payload: *mut u8,
+        payload_cap: u32,
+        out_len: *mut u32,
+    ) -> i32;
+    fn folder_pipe_try_recv(
+        header11: *mut u64,
+        payload: *mut u8,
+        payload_cap: u32,
+        out_len: *mut u32,
+    ) -> i32;
+    fn folder_pipe_wait_handle() -> usize;
+    fn folder_pipe_child_pid() -> u32;
+    fn folder_pipe_close();
+}
+
+fn send_cmd(cmd: &OutCmd) -> bool {
+    let (op, x, y, extra): (u8, u32, u32, &[u8]) = match cmd {
+        OutCmd::ReadPage { skip, take, path } => (0, *skip as u32, *take as u32, path.as_bytes()),
+        OutCmd::StartAsync { id, path } => (6, *id as u32, 0, path.as_bytes()),
+        OutCmd::Cancel { id } => (7, *id as u32, 0, &[]),
+        OutCmd::ReadStale { skip, take, path } => (8, *skip as u32, *take as u32, path.as_bytes()),
+        OutCmd::Progress { id } => (9, *id as u32, 0, &[]),
+        OutCmd::Trim => (2, 0, 0, &[]),
+        OutCmd::Flush => (3, 0, 0, &[]),
+        OutCmd::Info => (4, 0, 0, &[]),
+    };
+    let ptr = if extra.is_empty() { std::ptr::null() } else { extra.as_ptr() };
+    unsafe { folder_pipe_send(op, x, y, ptr, extra.len() as u32) == 1 }
+}
+
+fn send_all(cmds: &[OutCmd]) -> bool {
+    for c in cmds {
+        if !send_cmd(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn recv_event(buf: &mut Vec<u8>) -> Option<BackendEvent> {
+    let mut hdr = [0u64; 11];
+    let mut olen = 0u32;
+    let rc = unsafe {
+        folder_pipe_recv(
+            hdr.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut olen as *mut u32,
+        )
+    };
+    if rc != 1 {
+        return None;
+    }
+    Some(BackendEvent::from_header(&hdr, buf[..olen as usize].to_vec()))
+}
+
+fn kind_name(k: RowKind) -> &'static str {
+    match k {
+        RowKind::Empty => "empty",
+        RowKind::Stale => "stale",
+        RowKind::Provisional => "provisional",
+        RowKind::Final => "final",
+    }
+}
+
+fn outcome_name(o: EventOutcome) -> &'static str {
+    match o {
+        EventOutcome::Ignored => "ignored",
+        EventOutcome::DiscardedStale => "discarded_stale",
+        EventOutcome::Acknowledged => "ack",
+        EventOutcome::UpdatedStale => "updated_stale",
+        EventOutcome::UpdatedProvisional => "updated_provisional",
+        EventOutcome::UpdatedFinal => "updated_final",
+        EventOutcome::UpdatedPage => "updated_page",
+        EventOutcome::Failed(_) => "failed",
+        EventOutcome::Cancelled => "cancelled",
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn emit_state(out: &mut io::Stdout, tag: &str, elapsed_us: u64, b: &FolderBrowser, extra: &str) {
+    let first_name = if b.visible_rows.is_empty() { "" } else { b.visible_rows[0].name_str() };
+    let last_name = if b.visible_rows.is_empty() {
+        ""
+    } else {
+        b.visible_rows[b.visible_rows.len() - 1].name_str()
+    };
+    let line = format!(
+        "{{\"op\":\"{}\",\"us\":{},\"gen\":{},\"path\":\"{}\",\"kind\":\"{}\",\"loading\":{},\"cached\":{},\"can_retry\":{},\"offset\":{},\"visible\":{},\"total\":{},\"err\":{},\"stale_discarded\":{},\"in_flight\":{},\"first\":\"{}\",\"last\":\"{}\",\"extra\":\"{}\"}}\n",
+        tag,
+        elapsed_us,
+        b.current_gen,
+        json_escape(&b.current_path),
+        kind_name(b.row_kind),
+        if b.loading { "true" } else { "false" },
+        if b.cached { "true" } else { "false" },
+        if b.can_retry { "true" } else { "false" },
+        b.page_offset,
+        b.visible_rows.len(),
+        b.total_rows,
+        b.last_error,
+        b.stale_discarded,
+        b.in_flight.len(),
+        json_escape(first_name),
+        json_escape(last_name),
+        json_escape(extra),
+    );
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
+fn emit_rows_json(out: &mut io::Stdout, b: &FolderBrowser) {
+    let mut s = String::from("{\"op\":\"ROWS\",\"rows\":[");
+    for (i, r) in b.visible_rows.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "[\"{}\",{},{},{}]",
+            json_escape(r.name_str()),
+            r.size,
+            r.modified,
+            r.attrs
+        ));
+    }
+    s.push_str("]}\n");
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut out = io::stdout();
+    let mut browser = FolderBrowser::new(64);
+    let mut recv_buf = vec![0u8; 131072];
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let t0 = Instant::now();
+        let (cmd, rest) = match trimmed.find(' ') {
+            Some(i) => (&trimmed[..i], trimmed[i + 1..].trim()),
+            None => (trimmed, ""),
+        };
+        match cmd {
+            "SPAWN" => {
+                // SPAWN <budget> <slots> <ttl_ms> <watch_buf> <page_size> <exe_path>
+                let parts: Vec<&str> = rest.splitn(6, ' ').collect();
+                if parts.len() != 6 {
+                    emit_state(&mut out, "SPAWN", 0, &browser, "bad_args");
+                    continue;
+                }
+                let budget: u32 = parts[0].parse().unwrap_or(8 * 1024 * 1024);
+                let slots: u32 = parts[1].parse().unwrap_or(8);
+                let ttl: u32 = parts[2].parse().unwrap_or(60000);
+                let wbuf: u32 = parts[3].parse().unwrap_or(65536);
+                let psize: usize = parts[4].parse().unwrap_or(64);
+                let exe = parts[5];
+                browser = FolderBrowser::new(psize);
+                let ok = unsafe {
+                    folder_pipe_spawn(exe.as_ptr(), exe.len() as u32, budget, slots, ttl, wbuf) == 1
+                };
+                let pid = unsafe { folder_pipe_child_pid() };
+                emit_state(
+                    &mut out,
+                    "SPAWN",
+                    t0.elapsed().as_micros() as u64,
+                    &browser,
+                    &format!("ok={} child_pid={}", ok, pid),
+                );
+            }
+            "OPEN" => {
+                browser.request_stale_on_open = true;
+                let cmds = browser.open(rest.to_string());
+                let ok = send_all(&cmds);
+                emit_state(&mut out, "OPEN", t0.elapsed().as_micros() as u64, &browser, if ok { "sent" } else { "send_err" });
+            }
+            "OPEN_NOSTALE" => {
+                browser.request_stale_on_open = false;
+                let cmds = browser.open(rest.to_string());
+                let ok = send_all(&cmds);
+                emit_state(&mut out, "OPEN_NOSTALE", t0.elapsed().as_micros() as u64, &browser, if ok { "sent" } else { "send_err" });
+            }
+            "OPENGEN" => {
+                let parts: Vec<&str> = rest.splitn(2, ' ').collect();
+                let g: usize = parts.get(0).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let p = parts.get(1).copied().unwrap_or("");
+                browser.request_stale_on_open = false;
+                match browser.open_with_gen(p.to_string(), g) {
+                    Ok(cmds) => {
+                        let ok = send_all(&cmds);
+                        emit_state(&mut out, "OPENGEN", t0.elapsed().as_micros() as u64, &browser, if ok { "sent" } else { "send_err" });
+                    }
+                    Err(e) => emit_state(&mut out, "OPENGEN", t0.elapsed().as_micros() as u64, &browser, &format!("err={}", e)),
+                }
+            }
+            "CANCEL" => {
+                if let Some(c) = browser.cancel_current() {
+                    let ok = send_cmd(&c);
+                    emit_state(&mut out, "CANCEL", t0.elapsed().as_micros() as u64, &browser, if ok { "sent" } else { "send_err" });
+                } else {
+                    emit_state(&mut out, "CANCEL", t0.elapsed().as_micros() as u64, &browser, "noop");
+                }
+            }
+            "RETRY" => {
+                if let Some(cmds) = browser.retry() {
+                    let ok = send_all(&cmds);
+                    emit_state(&mut out, "RETRY", t0.elapsed().as_micros() as u64, &browser, if ok { "sent" } else { "send_err" });
+                } else {
+                    emit_state(&mut out, "RETRY", t0.elapsed().as_micros() as u64, &browser, "noop");
+                }
+            }
+            "BACK" => {
+                if let Some(cmds) = browser.back() {
+                    let ok = send_all(&cmds);
+                    emit_state(&mut out, "BACK", t0.elapsed().as_micros() as u64, &browser, if ok { "sent" } else { "send_err" });
+                } else {
+                    emit_state(&mut out, "BACK", t0.elapsed().as_micros() as u64, &browser, "empty_history");
+                }
+            }
+            "PAGEDOWN" => {
+                if let Some(c) = browser.page_down() {
+                    let ok = send_cmd(&c);
+                    if ok {
+                        if let Some(ev) = recv_event(&mut recv_buf) {
+                            let oc = browser.on_event(&ev);
+                            emit_state(&mut out, "PAGEDOWN", t0.elapsed().as_micros() as u64, &browser, outcome_name(oc));
+                        } else {
+                            emit_state(&mut out, "PAGEDOWN", t0.elapsed().as_micros() as u64, &browser, "eof");
+                        }
+                    } else {
+                        emit_state(&mut out, "PAGEDOWN", t0.elapsed().as_micros() as u64, &browser, "send_err");
+                    }
+                } else {
+                    emit_state(&mut out, "PAGEDOWN", t0.elapsed().as_micros() as u64, &browser, "clamped");
+                }
+            }
+            "PAGEUP" => {
+                if let Some(c) = browser.page_up() {
+                    let ok = send_cmd(&c);
+                    if ok {
+                        if let Some(ev) = recv_event(&mut recv_buf) {
+                            let oc = browser.on_event(&ev);
+                            emit_state(&mut out, "PAGEUP", t0.elapsed().as_micros() as u64, &browser, outcome_name(oc));
+                        } else {
+                            emit_state(&mut out, "PAGEUP", t0.elapsed().as_micros() as u64, &browser, "eof");
+                        }
+                    } else {
+                        emit_state(&mut out, "PAGEUP", t0.elapsed().as_micros() as u64, &browser, "send_err");
+                    }
+                } else {
+                    emit_state(&mut out, "PAGEUP", t0.elapsed().as_micros() as u64, &browser, "clamped");
+                }
+            }
+            "DRAIN_ONE" => {
+                if let Some(ev) = recv_event(&mut recv_buf) {
+                    let oc = browser.on_event(&ev);
+                    emit_state(
+                        &mut out,
+                        "DRAIN_ONE",
+                        t0.elapsed().as_micros() as u64,
+                        &browser,
+                        &format!("mode={} tag={} err={} oc={}", ev.mode, ev.tag, ev.error, outcome_name(oc)),
+                    );
+                } else {
+                    emit_state(&mut out, "DRAIN_ONE", t0.elapsed().as_micros() as u64, &browser, "eof");
+                }
+            }
+            "DRAIN_UNTIL_PREVIEW" => {
+                let mut detail = String::new();
+                while browser.loading && browser.row_kind != RowKind::Provisional {
+                    let Some(ev) = recv_event(&mut recv_buf) else {
+                        detail = "eof".to_string();
+                        break;
+                    };
+                    let oc = browser.on_event(&ev);
+                    detail = format!("mode={} tag={} oc={}", ev.mode, ev.tag, outcome_name(oc));
+                }
+                emit_state(&mut out, "DRAIN_UNTIL_PREVIEW", t0.elapsed().as_micros() as u64, &browser, &detail);
+            }
+            "DRAIN_UNTIL_IDLE" => {
+                let mut events = 0usize;
+                let mut saw_preview = false;
+                while browser.has_in_flight() || browser.loading {
+                    let Some(ev) = recv_event(&mut recv_buf) else {
+                        break;
+                    };
+                    events += 1;
+                    let oc = browser.on_event(&ev);
+                    if oc == EventOutcome::UpdatedProvisional {
+                        saw_preview = true;
+                    }
+                }
+                emit_state(
+                    &mut out,
+                    "DRAIN_UNTIL_IDLE",
+                    t0.elapsed().as_micros() as u64,
+                    &browser,
+                    &format!("events={} saw_preview={}", events, saw_preview),
+                );
+            }
+            "TRY_DRAIN_NONBLOCK" => {
+                let mut hdr = [0u64; 11];
+                let mut olen = 0u32;
+                let wh = unsafe { folder_pipe_wait_handle() };
+                let rc = unsafe {
+                    folder_pipe_try_recv(
+                        hdr.as_mut_ptr(),
+                        recv_buf.as_mut_ptr(),
+                        recv_buf.len() as u32,
+                        &mut olen as *mut u32,
+                    )
+                };
+                if rc == 1 {
+                    let ev = BackendEvent::from_header(&hdr, recv_buf[..olen as usize].to_vec());
+                    let oc = browser.on_event(&ev);
+                    emit_state(&mut out, "TRY_DRAIN_NONBLOCK", t0.elapsed().as_micros() as u64, &browser, &format!("rc=1 wh_ok={} oc={}", wh != 0, outcome_name(oc)));
+                } else {
+                    emit_state(&mut out, "TRY_DRAIN_NONBLOCK", t0.elapsed().as_micros() as u64, &browser, &format!("rc={} wh_ok={}", rc, wh != 0));
+                }
+            }
+            "SET_STALE_BUG" => {
+                browser.allow_stale_bug = rest == "1";
+                emit_state(&mut out, "SET_STALE_BUG", 0, &browser, rest);
+            }
+            "ROWS" => {
+                emit_rows_json(&mut out, &browser);
+            }
+            "STATE" => {
+                emit_state(&mut out, "STATE", 0, &browser, "ok");
+            }
+            "QUIT" => {
+                break;
+            }
+            _ => {
+                emit_state(&mut out, "UNKNOWN", 0, &browser, cmd);
+            }
+        }
+    }
+    unsafe { folder_pipe_close(); }
+}

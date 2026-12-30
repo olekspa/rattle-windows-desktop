@@ -1,0 +1,92 @@
+// App keys are opaque UTF-16. Only a verified package target may share an ID
+// with its shortcut. Display names never identify an application.
+use crate::search::Entry;
+
+pub struct App {
+    pub key: Vec<u16>,
+    pub link: Vec<u16>,
+    pub packaged: bool,
+    pub pinned: bool,
+    pub visible: bool,
+}
+
+impl App {
+    pub fn new(key: Vec<u16>, flags: u32) -> Self {
+        Self { key, link: Vec::new(), packaged: flags & 1 != 0, pinned: flags & 2 != 0, visible: true }
+    }
+}
+
+// Preserve native indices for dispatch. Merge aliases into the searchable text
+// of the preferred entry without changing its display name or launch target.
+pub fn join(apps: &mut [App], data: &mut [Entry]) {
+    assert_eq!(apps.len(), data.len());
+    let mut aliases = Vec::new();
+    {
+        // Borrow the opaque keys only while indexing. Visiting packaged items
+        // first keeps the same winner and alias order as sorting by (key, kind, i).
+        let mut first = std::collections::HashMap::with_capacity(apps.len());
+        for packaged in [true, false] {
+            for i in 0..apps.len() {
+                let app = &apps[i];
+                if app.packaged != packaged || app.key.is_empty() { continue; }
+                let winner = *first.entry(app.key.as_slice()).or_insert(i);
+                if winner != i { aliases.push((winner, i)); }
+            }
+        }
+    }
+    for (a, b) in aliases {
+        apps[b].visible = false;
+        if apps[b].pinned { apps[a].pinned = true; }
+        if data[a].title != data[b].title && data[a].detail.len() < 4096 {
+            let alias = data[b].title.clone();
+            data[a].detail.push(32);
+            data[a].detail.extend_from_slice(&alias);
+        }
+    }
+}
+
+pub fn identity(apps: &[App], key: &[u16]) -> Option<u64> {
+    if !key.is_empty() {
+        let mut target = key;
+        // A selection made during the shortcut scan still has its old path.
+        // Follow that exact path to the verified package key after enrichment.
+        for app in apps {
+            if !app.key.is_empty() && app.link.as_slice() == key {
+                target = app.key.as_slice();
+                break;
+            }
+        }
+        for i in 0..apps.len() {
+            if apps[i].visible && apps[i].key.as_slice() == target { return Some(i as u64); }
+        }
+    }
+    None
+}
+
+fn included(row: &App, scope: u32) -> bool {
+    row.visible && match scope {
+        1 => row.pinned,
+        2 => row.packaged,
+        3 => !row.packaged,
+        _ => true,
+    }
+}
+
+pub fn matches(apps: &[App], data: &[Entry], query: &[u16], scope: u32) -> Vec<u32> {
+    assert_eq!(apps.len(), data.len());
+    if !query.is_empty() {
+        // Reject aliases and out-of-scope entries before scoring. A favorite
+        // should never displace a better match on a typed search.
+        return crate::search::ranked(data, query, |i| included(&apps[i], scope));
+    }
+    let mut pins = Vec::new();
+    let mut rest = Vec::new();
+    for i in 0..apps.len() {
+        let row = &apps[i];
+        if !included(row, scope) { continue; }
+        if row.pinned { pins.push(i as u32); }
+        else { rest.push(i as u32); }
+    }
+    pins.extend_from_slice(&rest);
+    pins
+}

@@ -1,0 +1,105 @@
+// Labels and the query are lowercased by Windows with the same invariant locale.
+pub struct Entry {
+    pub id: u64,
+    pub title: Vec<u16>,
+    pub detail: Vec<u16>,
+}
+
+fn boundary(c: u16) -> bool {
+    c <= 32 || c == 45 || c == 46 || c == 47 || c == 92 || c == 95 || c == 8212
+}
+
+fn cost(title: &[u16], word: &[u16]) -> Option<usize> {
+    if word.len() > title.len() { return None; }
+    let mut best = None;
+    for i in 0..(title.len() - word.len() + 1) {
+        if title[i] == word[0] && (word.len() == 1 || title[i..i + word.len()] == *word) {
+            if i == 0 { return Some(if title.len() == word.len() { 0 } else { 1 }); }
+            if boundary(title[i - 1]) { return Some(2); }
+            best = Some(3);
+        }
+    }
+    best
+}
+
+// Keep desktop Z order and the native catalog order as tie breakers. Empty search
+// needs neither scoring nor sorting. Each query term must occur, in any order.
+pub fn matches(items: &[Entry], query: &[u16]) -> Vec<u32> {
+    ranked(items, query, |_| true)
+}
+
+pub fn ranked(items: &[Entry], query: &[u16], include: impl Fn(usize) -> bool) -> Vec<u32> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    for i in 0..query.len() {
+        if query[i] <= 32 {
+            if i > start { words.push(&query[start..i]); }
+            start = i + 1;
+        }
+    }
+    if start < query.len() { words.push(&query[start..]); }
+    let mut rows = Vec::with_capacity(items.len());
+    if words.is_empty() {
+        for i in 0..items.len() {
+            if include(i) { rows.push(i as u32); }
+        }
+        return rows;
+    }
+    // Each matched term contributes 0..4 points. Count scores, then scatter
+    // in native order. Equal scores retain their Z order or catalog order.
+    let mut offsets = vec![0usize; 4 * words.len() + 1];
+    let mut hits = Vec::new();
+    for i in 0..items.len() {
+        if !include(i) { continue; }
+        let mut score = 0usize;
+        let mut eligible = true;
+        for word in &words {
+            match cost(&items[i].title, word) {
+                Some(points) => { score += points; }
+                None => {
+                    // Permit a title term and a process or shortcut-group term in one search.
+                    if cost(&items[i].detail, word).is_some() { score += 4; }
+                    else { eligible = false; break; }
+                }
+            }
+        }
+        if eligible {
+            offsets[score] += 1;
+            hits.push((score, i as u32));
+        }
+    }
+    let mut start = 0;
+    for n in &mut offsets {
+        let count = *n;
+        *n = start;
+        start += count;
+    }
+    rows.resize(hits.len(), 0);
+    for (score, i) in hits {
+        rows[offsets[score]] = i;
+        offsets[score] += 1;
+    }
+    rows
+}
+
+pub fn move_to(items: &[Entry], rows: &[u32], keep: Option<u64>) -> usize {
+    if let Some(id) = keep {
+        for i in 0..rows.len() {
+            if items[rows[i] as usize].id == id { return i; }
+        }
+    }
+    0
+}
+// The task strip shows a page of buttons. Left/right wrap through tasks while
+// Page Up/Down move to the first task of a neighboring page, including a short last page.
+pub fn step(count: usize, current: usize, width: usize, action: i32) -> usize {
+    if count == 0 || width == 0 || current >= count { return 0; }
+    let start = current / width * width;
+    match action {
+        21 => if start == 0 { (count - 1) / width * width } else { start - width },
+        22 => if width >= count - start { 0 } else { start + width },
+        23 => if current == 0 { count - 1 } else { current - 1 },
+        24 => if current == count - 1 { 0 } else { current + 1 },
+        _ => current,
+    }
+}

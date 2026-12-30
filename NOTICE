@@ -1,0 +1,17 @@
+Rattle Windows Desktop
+Copyright 2026 olekspa
+
+An independent experimental Windows desktop. This project is not affiliated with
+or endorsed by Anthropic PBC, the Open Rattle project, or Microsoft.
+
+The folder engine derives from the project's Rattle directory and sorting work.
+Neon contributed the folder client, pipe transport, row decoder and stress tests.
+The source preserves the Glint MIT notice in docs/GLINT-LICENSE.txt. The native
+Windows preview uses the Rattle standard library and runtime. Their notices and
+third-party terms are included under notices/ in the portable distribution and
+in the public Windows compiler kit linked from the README.
+
+Rattle
+Copyright 2026 Anthropic PBC
+
+This product includes software developed at Anthropic PBC.

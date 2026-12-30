@@ -1,0 +1,459 @@
+// Pure Rattle folder browser state machine for the Phase 9 directory backend.
+// Zero Win32, pipe, or filesystem calls — directly portable to desktop/src/ and
+// independently unit-testable with zero DLL dependencies.
+
+pub const MODE_OK: u64 = 0;
+pub const MODE_HIT: u64 = 1;
+pub const MODE_MISS: u64 = 2;
+pub const MODE_FORCED: u64 = 3;
+pub const MODE_PATCH: u64 = 4;
+pub const MODE_BYPASS: u64 = 10;
+pub const MODE_ERROR: u64 = 12;
+pub const MODE_STARTED: u64 = 13;
+pub const MODE_PREVIEW: u64 = 14;
+pub const MODE_READY: u64 = 15;
+pub const MODE_CANCELLING: u64 = 16;
+pub const MODE_CANCELLED: u64 = 17;
+pub const MODE_STALE: u64 = 18;
+pub const MODE_FAILED: u64 = 19;
+pub const MODE_PROGRESS: u64 = 20;
+pub const MODE_BUSY: u64 = 21;
+pub const MODE_QUEUED: u64 = 22;
+pub const MODE_UNCACHED: u64 = 23;
+
+pub const ATTR_DIR: u32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowKind {
+    Empty,
+    Stale,
+    Provisional,
+    Final,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FolderRow {
+    pub name: Vec<u8>,
+    pub size: u64,
+    pub modified: u64,
+    pub attrs: u32,
+}
+
+impl FolderRow {
+    pub fn is_dir(&self) -> bool {
+        (self.attrs & ATTR_DIR) != 0
+    }
+    pub fn name_str(&self) -> &str {
+        std::str::from_utf8(&self.name).unwrap_or("")
+    }
+}
+
+#[derive(Clone)]
+pub struct BackendEvent {
+    pub mode: u64,
+    pub n: usize,
+    pub tag: usize,
+    pub slots: usize,
+    pub charge: usize,
+    pub evicted: u64,
+    pub scans: u64,
+    pub overflow: u64,
+    pub error: u32,
+    pub dispatch_ns: u64,
+    pub payload: Vec<u8>,
+}
+
+impl BackendEvent {
+    pub fn from_header(h: &[u64; 11], payload: Vec<u8>) -> Self {
+        Self {
+            mode: h[0],
+            n: h[1] as usize,
+            tag: h[2] as usize,
+            slots: h[4] as usize,
+            charge: h[5] as usize,
+            evicted: h[6],
+            scans: h[7],
+            overflow: h[8],
+            error: h[9] as u32,
+            dispatch_ns: h[10],
+            payload,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OutCmd {
+    ReadPage { skip: usize, take: usize, path: String },
+    StartAsync { id: usize, path: String },
+    Cancel { id: usize },
+    ReadStale { skip: usize, take: usize, path: String },
+    Progress { id: usize },
+    Flush,
+    Trim,
+    Info,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EventOutcome {
+    Ignored,
+    DiscardedStale,
+    Acknowledged,
+    UpdatedStale,
+    UpdatedProvisional,
+    UpdatedFinal,
+    UpdatedPage,
+    Failed(u32),
+    Cancelled,
+}
+
+pub fn decode_rows(data: &[u8]) -> Result<Vec<FolderRow>, u32> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        if i + 24 > data.len() {
+            return Err(13);
+        }
+        let n = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+        let size = u64::from_le_bytes([
+            data[i + 4], data[i + 5], data[i + 6], data[i + 7],
+            data[i + 8], data[i + 9], data[i + 10], data[i + 11],
+        ]);
+        let modified = u64::from_le_bytes([
+            data[i + 12], data[i + 13], data[i + 14], data[i + 15],
+            data[i + 16], data[i + 17], data[i + 18], data[i + 19],
+        ]);
+        let attrs = u32::from_le_bytes([data[i + 20], data[i + 21], data[i + 22], data[i + 23]]);
+        i += 24;
+        if i + n > data.len() {
+            return Err(13);
+        }
+        let name = data[i..i + n].to_vec();
+        if std::str::from_utf8(&name).is_err() {
+            return Err(1113);
+        }
+        i += n;
+        out.push(FolderRow { name, size, modified, attrs });
+    }
+    Ok(out)
+}
+
+pub struct FolderBrowser {
+    pub current_path: String,
+    pub current_gen: usize,
+    pub history: Vec<String>,
+    pub page_size: usize,
+    pub page_offset: usize,
+    pub total_rows: usize,
+    pub row_kind: RowKind,
+    pub visible_rows: Vec<FolderRow>,
+    pub loading: bool,
+    pub cached: bool,
+    pub can_retry: bool,
+    pub awaiting_page: bool,
+    pub pending_page_offset: usize,
+    pub cancelled_current: bool,
+    pub last_error: u32,
+    pub stale_discarded: u64,
+    pub in_flight: Vec<usize>,
+    pub pending_stale_gens: Vec<usize>,
+    pub request_stale_on_open: bool,
+    // Negative-control switch ONLY (strictly false in production).
+    pub allow_stale_bug: bool,
+}
+
+impl FolderBrowser {
+    pub fn new(page_size: usize) -> Self {
+        let ps = if page_size == 0 { 64 } else if page_size > 256 { 256 } else { page_size };
+        Self {
+            current_path: String::new(),
+            current_gen: 0,
+            history: Vec::new(),
+            page_size: ps,
+            page_offset: 0,
+            total_rows: 0,
+            row_kind: RowKind::Empty,
+            visible_rows: Vec::new(),
+            loading: false,
+            cached: false,
+            can_retry: false,
+            awaiting_page: false,
+            pending_page_offset: 0,
+            cancelled_current: false,
+            last_error: 0,
+            stale_discarded: 0,
+            in_flight: Vec::new(),
+            pending_stale_gens: Vec::new(),
+            request_stale_on_open: true,
+            allow_stale_bug: false,
+        }
+    }
+
+    fn navigate_internal(&mut self, path: String, generation: usize, push_history: bool) -> Result<Vec<OutCmd>, u32> {
+        if generation <= self.current_gen {
+            return Err(87);
+        }
+        if push_history && !self.current_path.is_empty() && self.current_path != path {
+            if self.history.len() >= 64 {
+                self.history.remove(0);
+            }
+            self.history.push(self.current_path.clone());
+        }
+        self.current_path = path.clone();
+        self.current_gen = generation;
+        self.page_offset = 0;
+        self.pending_page_offset = 0;
+        self.total_rows = 0;
+        self.row_kind = RowKind::Empty;
+        self.visible_rows.clear();
+        self.loading = true;
+        self.cached = false;
+        self.can_retry = false;
+        self.awaiting_page = false;
+        self.cancelled_current = false;
+        self.last_error = 0;
+        self.in_flight.push(generation);
+
+        let mut cmds = Vec::new();
+        cmds.push(OutCmd::StartAsync { id: generation, path: path.clone() });
+        if self.request_stale_on_open {
+            self.pending_stale_gens.push(generation);
+            cmds.push(OutCmd::ReadStale { skip: 0, take: self.page_size, path });
+        }
+        Ok(cmds)
+    }
+
+    pub fn open(&mut self, path: String) -> Vec<OutCmd> {
+        let next = self.current_gen + 1;
+        self.navigate_internal(path, next, true).unwrap()
+    }
+
+    pub fn open_with_gen(&mut self, path: String, generation: usize) -> Result<Vec<OutCmd>, u32> {
+        self.navigate_internal(path, generation, true)
+    }
+
+    pub fn retry(&mut self) -> Option<Vec<OutCmd>> {
+        if self.current_path.is_empty() {
+            return None;
+        }
+        let next = self.current_gen + 1;
+        let path = self.current_path.clone();
+        self.navigate_internal(path, next, false).ok()
+    }
+
+    pub fn back(&mut self) -> Option<Vec<OutCmd>> {
+        let prev = self.history.pop()?;
+        let next = self.current_gen + 1;
+        self.navigate_internal(prev, next, false).ok()
+    }
+
+    pub fn cancel_current(&mut self) -> Option<OutCmd> {
+        if !self.loading || self.current_gen == 0 {
+            return None;
+        }
+        self.cancelled_current = true;
+        Some(OutCmd::Cancel { id: self.current_gen })
+    }
+
+    pub fn page_down(&mut self) -> Option<OutCmd> {
+        if self.loading || self.awaiting_page || self.row_kind != RowKind::Final || !self.cached {
+            return None;
+        }
+        let next_off = self.page_offset + self.page_size;
+        if next_off >= self.total_rows {
+            return None;
+        }
+        self.awaiting_page = true;
+        self.pending_page_offset = next_off;
+        Some(OutCmd::ReadPage {
+            skip: next_off,
+            take: self.page_size,
+            path: self.current_path.clone(),
+        })
+    }
+
+    pub fn page_up(&mut self) -> Option<OutCmd> {
+        if self.loading || self.awaiting_page || self.row_kind != RowKind::Final || !self.cached {
+            return None;
+        }
+        if self.page_offset == 0 {
+            return None;
+        }
+        let next_off = self.page_offset.saturating_sub(self.page_size);
+        self.awaiting_page = true;
+        self.pending_page_offset = next_off;
+        Some(OutCmd::ReadPage {
+            skip: next_off,
+            take: self.page_size,
+            path: self.current_path.clone(),
+        })
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    fn finish_id(&mut self, id: usize) {
+        if let Some(pos) = self.in_flight.iter().position(|&x| x == id) {
+            self.in_flight.remove(pos);
+        }
+    }
+
+    pub fn on_event(&mut self, ev: &BackendEvent) -> EventOutcome {
+        match ev.mode {
+            MODE_STARTED | MODE_QUEUED | MODE_CANCELLING | MODE_PROGRESS => {
+                if ev.tag != self.current_gen {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                EventOutcome::Acknowledged
+            }
+            MODE_PREVIEW => {
+                // Reject preview for any wrong gen, cancelled current gen, or after ANY terminal state (!loading / Final).
+                let is_stale = ev.tag != self.current_gen
+                    || self.cancelled_current
+                    || !self.loading
+                    || self.row_kind == RowKind::Final;
+                if is_stale && !self.allow_stale_bug {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                match decode_rows(&ev.payload) {
+                    Ok(rows) => {
+                        self.visible_rows = rows;
+                        self.total_rows = ev.n;
+                        self.row_kind = RowKind::Provisional;
+                        EventOutcome::UpdatedProvisional
+                    }
+                    Err(code) => {
+                        self.last_error = code;
+                        EventOutcome::Failed(code)
+                    }
+                }
+            }
+            MODE_READY | MODE_UNCACHED => {
+                self.finish_id(ev.tag);
+                if ev.tag == self.current_gen && self.cancelled_current && !self.allow_stale_bug {
+                    // Cancellation lost the race to a READY already in transit: this IS the terminal
+                    // reply for current_gen (Op7 will get ERROR 1168), so clear loading cleanly
+                    // while suppressing the cancelled rows!
+                    self.stale_discarded += 1;
+                    self.loading = false;
+                    self.can_retry = true;
+                    self.last_error = 995;
+                    return EventOutcome::DiscardedStale;
+                }
+                let is_stale = ev.tag != self.current_gen || self.cancelled_current;
+                if is_stale && !self.allow_stale_bug {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                match decode_rows(&ev.payload) {
+                    Ok(mut rows) => {
+                        if rows.len() > self.page_size {
+                            rows.truncate(self.page_size);
+                        }
+                        self.visible_rows = rows;
+                        self.total_rows = ev.n;
+                        self.page_offset = 0;
+                        self.pending_page_offset = 0;
+                        self.row_kind = RowKind::Final;
+                        self.cached = ev.mode == MODE_READY;
+                        self.loading = false;
+                        self.can_retry = false;
+                        self.last_error = 0;
+                        EventOutcome::UpdatedFinal
+                    }
+                    Err(code) => {
+                        self.loading = false;
+                        self.can_retry = true;
+                        self.last_error = code;
+                        EventOutcome::Failed(code)
+                    }
+                }
+            }
+            MODE_CANCELLED => {
+                self.finish_id(ev.tag);
+                if ev.tag != self.current_gen {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                self.loading = false;
+                self.can_retry = true;
+                self.last_error = ev.error;
+                EventOutcome::Cancelled
+            }
+            MODE_FAILED => {
+                self.finish_id(ev.tag);
+                if ev.tag != self.current_gen {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                self.loading = false;
+                self.can_retry = true;
+                self.last_error = ev.error;
+                EventOutcome::Failed(ev.error)
+            }
+            MODE_STALE => {
+                // MODE_STALE carries tag == 0 (untagged synchronous op 8 reply). Correlate strictly
+                // in FIFO order against `pending_stale_gens` so an earlier open(A)'s stale read
+                // can never overwrite open(B) before A drains!
+                let stale_gen = if !self.pending_stale_gens.is_empty() {
+                    self.pending_stale_gens.remove(0)
+                } else {
+                    0
+                };
+                let matches_current = stale_gen == self.current_gen
+                    && self.loading
+                    && self.row_kind == RowKind::Empty
+                    && !self.cancelled_current;
+                if !matches_current && !self.allow_stale_bug {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                match decode_rows(&ev.payload) {
+                    Ok(rows) => {
+                        self.visible_rows = rows;
+                        self.total_rows = ev.n;
+                        self.row_kind = RowKind::Stale;
+                        EventOutcome::UpdatedStale
+                    }
+                    Err(_) => EventOutcome::Ignored,
+                }
+            }
+            MODE_HIT | MODE_MISS | MODE_FORCED | MODE_PATCH | MODE_BYPASS => {
+                if !self.awaiting_page || self.loading || self.row_kind != RowKind::Final {
+                    self.stale_discarded += 1;
+                    return EventOutcome::DiscardedStale;
+                }
+                self.awaiting_page = false;
+                match decode_rows(&ev.payload) {
+                    Ok(rows) => {
+                        self.visible_rows = rows;
+                        self.total_rows = ev.n;
+                        self.page_offset = self.pending_page_offset;
+                        self.cached = ev.mode != MODE_BYPASS;
+                        EventOutcome::UpdatedPage
+                    }
+                    Err(code) => {
+                        self.last_error = code;
+                        EventOutcome::Failed(code)
+                    }
+                }
+            }
+            MODE_BUSY | MODE_ERROR => {
+                // Untagged MODE_ERROR with tag == 0 can be a cache miss (1168) from a pending op 8 stale read!
+                if ev.mode == MODE_ERROR && ev.tag == 0 && !self.awaiting_page && !self.pending_stale_gens.is_empty() {
+                    let _ = self.pending_stale_gens.remove(0);
+                    return EventOutcome::Ignored;
+                }
+                if self.awaiting_page {
+                    self.awaiting_page = false;
+                    self.last_error = ev.error;
+                    return EventOutcome::Failed(ev.error);
+                }
+                EventOutcome::Ignored
+            }
+            _ => EventOutcome::Ignored,
+        }
+    }
+}

@@ -1,0 +1,1223 @@
+#![dialect(Rust)]
+mod folder_filter;
+mod tree_index;
+use std::io::{self,Read,Write};
+use std::time::{Duration,Instant};
+use std::sync::mpsc;
+use std::ptr::{null,null_mut};
+fn u32at(b:&[u8],i:usize)->u32 {
+    u32::from_le_bytes([b[i],b[i+1],b[i+2],b[i+3]])
+}
+fn u64at(b:&[u8],i:usize)->u64 {
+    u32at(b,i) as u64 | ((u32at(b,i+4) as u64)<<32)
+}
+
+fn encode(s:&[u8], out:&mut Vec<u8>) {
+    let mut i=0;
+    while i<s.len() {
+        let b=s[i];
+        if b>=48 && b<=57 {
+            let start=i;
+            while i<s.len() && s[i]>=48 && s[i]<=57 {i+=1;}
+            let mut j=start;
+            while j<i && s[j]==48 {j+=1;}
+            out.push(48);
+            if i-j<255 {out.push((i-j) as u8);} else {
+                out.push(255);
+                out.extend_from_slice(&((i-j-255) as u32).to_be_bytes());
+            }
+            out.extend_from_slice(&s[j..i]);
+        } else {
+            out.push(b.to_ascii_lowercase());
+            i+=1;
+        }
+    }
+}
+
+use std::os::windows::kernel32::{CreateFileW,GetFileInformationByHandleEx,GetLastError,CloseHandle,GetFileInformationByHandle,WaitForSingleObject};
+use std::os::windows::types::{Overlapped,FileTime,ByHandleFileInformation};
+// These six Kernel32 calls are outside the public Windows kit.
+unsafe extern "C" {
+    fn desk_ReadDirectoryChangesW(dir: usize, buf: *mut u8, len: u32, subtree: i32, filter: u32,
+                                  written: *mut u32, op: *mut Overlapped, completion: usize) -> i32;
+    fn desk_CreateEventW(security: *mut u8, manual: i32, initial: i32, name: *const u16) -> usize;
+    fn desk_GetOverlappedResult(file: usize, op: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+    fn desk_CancelIoEx(file: usize, op: *mut Overlapped) -> i32;
+    fn desk_FindFirstFileW(name: *const u16, data: *mut u8) -> usize;
+    fn desk_FindClose(search: usize) -> i32;
+}
+fn trim_heap(){std::alloc::release_kept();}
+
+struct Names<'a>{bytes:&'a [u8],rows:&'a [Row]}
+impl<'a> Names<'a>{
+    fn at(&self,i:usize)->&'a [u8] {name_at(self.bytes,self.rows,i)}
+}
+type Item=(u64,u32,u32);
+type Bins=Vec<Vec<u32>>;
+
+fn word(s:&[u8])->u64 {
+    let mut bytes=[0u8;8];
+    let n=s.len().min(8);
+    bytes[..n].copy_from_slice(&s[..n]);
+    u64::from_be_bytes(bytes)
+}
+fn prefix(names:&Names,flow:&Flow)->Result<usize,u32> {
+    let first=names.at(0);
+    let mut n=first.len();
+    for i in 1..names.rows.len() {
+        if i%1024==0 {flow.check()?;}
+        let s=names.at(i);
+        n=n.min(s.len());
+        let mut j=0; while j<n && first[j]==s[j] {j+=1;} n=j;
+        if n==0 {break;}
+    }
+    // Unicode lowercase can depend on letters before the cut (Greek Final_Sigma).
+    if n!=0 && !names.bytes.is_ascii() {return Ok(0);}
+    while n>0 && first[n-1].is_ascii_digit(){n-=1;}
+    Ok(n)
+}
+
+// Split by full natural key into ordered ranges before materializing keys.
+// The partition pass retains only u32 row IDs. Each sorting worker reuses
+// one bounded key arena. Oversized ranges are merged without giant key arrays.
+const RUN:usize=8192;
+fn append_key(raw:&[u8],out:&mut Vec<u8>){
+    if raw.is_ascii(){encode(raw,out);}
+    else{encode(std::str::from_utf8(raw).unwrap().to_lowercase().as_bytes(),out);}
+}
+fn partition(names:&Names,start:usize,end:usize,cut:usize,piv:&[(u64,Vec<u8>)],f:&Flow)->Result<Bins,u32>{
+    let mut bins=Vec::with_capacity(piv.len()+1);
+    let guess=(end-start)/(piv.len()+1);
+    for _ in 0..=piv.len(){bins.push(Vec::with_capacity(guess+guess/5+8));}
+    let mut key=Vec::with_capacity(128);
+    for i in start..end {
+        if i%512==0 {f.check()?;}
+        key.clear();
+        append_key(&names.at(i)[cut..],&mut key);
+        let k=word(&key);
+        let mut lo=0;
+        let mut hi=piv.len();
+        while lo<hi {
+            let m=(lo+hi)/2;
+            if k<piv[m].0 || (k==piv[m].0 && key.as_slice()<piv[m].1.as_slice()){hi=m;}else{lo=m+1;}
+        }
+        bins[lo].push(i as u32);
+    }
+    Ok(bins)
+}
+struct Scratch{keys:Vec<u8>,items:Vec<Item>,left:Vec<u8>,right:Vec<u8>,temp:Vec<u32>}
+impl Scratch{
+    fn new()->Self{Self{keys:Vec::new(),items:Vec::new(),left:Vec::new(),right:Vec::new(),temp:Vec::new()}}
+}
+fn key_at(keys:&[u8],pos:u32)->&[u8]{
+    let start=pos as usize;
+    let n=keys[start-1] as usize+256*(keys[start-2] as usize);
+    &keys[start..start+n]
+}
+fn order_run(ids:&mut [u32],names:&Names,cut:usize,s:&mut Scratch,f:&Flow)->Result<(),u32>{
+    let a=&mut s.keys;
+    let v=&mut s.items;
+    a.clear(); v.clear();
+    a.reserve(ids.len()*32);
+    v.reserve(ids.len());
+    for j in 0..ids.len(){
+        if j%512==0{f.check()?;}
+        let id=ids[j];
+        a.push(0);a.push(0);
+        let off=a.len();
+        append_key(&names.at(id as usize)[cut..],a);
+        let len=a.len()-off;
+        assert!(len<65536);
+        a[off-2]=(len>>8) as u8;
+        a[off-1]=len as u8;
+        v.push((word(&a[off..]),id,off as u32));
+    }
+    v.sort_unstable_by(|x,y|x.0.cmp(&y.0));
+    let mut i=0;
+    while i<v.len(){
+        let mut j=i+1;
+        while j<v.len() && v[i].0==v[j].0{j+=1;}
+        if j>i+1 {
+            v[i..j].sort_unstable_by(|x,y|{
+                let c=key_at(a,x.2).cmp(key_at(a,y.2));
+                if c==std::cmp::Ordering::Equal{names.at(x.1 as usize).cmp(names.at(y.1 as usize))}else{c}
+            });
+        }
+        while i<j{ids[i]=v[i].1;i+=1;}
+    }
+    f.check()
+}
+fn sort_ids(ids:&mut [u32],names:&Names,cut:usize,s:&mut Scratch,f:&Flow)->Result<(),u32>{
+    let n=ids.len();
+    let mut start=0;
+    while start<n{
+        let end=(start+RUN).min(n);
+        order_run(&mut ids[start..end],names,cut,s,f)?;
+        start=end;
+    }
+    let mut width=RUN;
+    while width<n{
+        start=0;
+        while start+width<n{
+            let mid=start+width;
+            let end=(mid+width).min(n);
+            let mut l=start;
+            let mut r=mid;
+            s.temp.clear();
+            let mut load_l=true;
+            let mut load_r=true;
+            while l<mid && r<end {
+                if s.temp.len()%256==0 {f.check()?;}
+                let a=names.at(ids[l] as usize);
+                let b=names.at(ids[r] as usize);
+                if load_l{natural(&a[cut..],&mut s.left);}
+                if load_r{natural(&b[cut..],&mut s.right);}
+                let c=s.left.cmp(&s.right);
+                if c==std::cmp::Ordering::Less || (c==std::cmp::Ordering::Equal && a<=b){
+                    s.temp.push(ids[l]);l+=1;load_l=true;load_r=false;
+                }else{s.temp.push(ids[r]);r+=1;load_l=false;load_r=true;}
+            }
+            s.temp.extend_from_slice(&ids[l..mid]);
+            s.temp.extend_from_slice(&ids[r..end]);
+            ids[start..end].copy_from_slice(&s.temp);
+            start=end;
+        }
+        width*=2;
+    }
+    Ok(())
+}
+fn stripe(j:usize,workers:usize,parts:&[Bins],names:&Names,cut:usize,f:&Flow)->Result<Bins,u32>{
+    let mut s=Scratch::new();
+    let mut sorted=Vec::new();
+    let mut b=j;
+    while b<parts[0].len(){
+        f.check()?;
+        let mut count=0;
+        for p in parts {count+=p[b].len();}
+        let mut ids=Vec::with_capacity(count);
+        for p in parts {ids.extend_from_slice(&p[b]);}
+        sort_ids(&mut ids,names,cut,&mut s,f)?;
+        sorted.push(ids);
+        b+=workers;
+    }
+    Ok(sorted)
+}
+fn run(names:&Names,workers:usize,f:&Flow)->Result<Vec<u32>,u32>{
+    let n=names.rows.len();
+    if n==0{return Ok(Vec::new());}
+    f.stage(2)?;
+    let cut=prefix(names,f)?;
+    if n<=RUN {
+        let mut ids=Vec::with_capacity(n);
+        for i in 0..n{ids.push(i as u32);}
+        order_run(&mut ids,names,cut,&mut Scratch::new(),f)?;
+        return Ok(ids);
+    }
+    let width=((n+3071)/3072).max(workers*2).min(1024);
+    let samples=width*8;
+    let mut sample=Vec::with_capacity(samples);
+    let mut key=Vec::new();
+    for i in 0..samples{
+        if i%256==0{f.check()?;}
+        natural(&names.at(i*n/samples)[cut..],&mut key);
+        sample.push((word(&key),key.clone()));
+    }
+    sample.sort_unstable();
+    let mut piv=Vec::with_capacity(width-1);
+    for i in 1..width{piv.push(sample[i*8].clone());}
+    drop(sample);
+    let p=piv.as_slice();
+    let step=(n+workers-1)/workers;
+    let parts=std::thread::scope(|scope|->Result<Vec<Bins>,u32>{
+        let mut tasks=Vec::new();
+        for j in 1..workers{
+            tasks.push(std::thread::Builder::new().stack_size(393216).spawn_scoped(scope,move||
+                partition(names,j*step,((j+1)*step).min(n),cut,p,f)).map_err(|_|8u32)?);
+        }
+        let mut answer=vec![partition(names,0,step,cut,p,f)?];
+        for t in tasks {answer.push(t.join().unwrap()?);}
+        Ok(answer)
+    })?;
+    f.stage(3)?;
+    let bs=parts.as_slice();
+    let stripes=std::thread::scope(|scope|->Result<Vec<Bins>,u32>{
+        let mut tasks=Vec::new();
+        for j in 1..workers{
+            tasks.push(std::thread::Builder::new().stack_size(393216).spawn_scoped(scope,move||
+                stripe(j,workers,bs,names,cut,f)).map_err(|_|8u32)?);
+        }
+        let mut answer=vec![stripe(0,workers,bs,names,cut,f)?];
+        for t in tasks {answer.push(t.join().unwrap()?);}
+        Ok(answer)
+    })?;
+    drop(parts);
+    let mut ids=Vec::with_capacity(n);
+    for i in 0..width{f.check()?;ids.extend_from_slice(&stripes[i%workers][i/workers]);}
+    assert!(ids.len()==n);
+    Ok(ids)
+}
+
+// 60 KiB was fastest in the local size sweep. Keep the notification buffer independent.
+const BATCH_BYTES:usize=60*1024;
+const PIPELINED:bool=true;
+// Size, last-write time, raw attributes, end of name in the contiguous UTF-8 arena.
+type Row=(u64,u64,u32,u32);
+fn name_at<'a>(arena:&'a [u8],rows:&[Row],i:usize)->&'a [u8] {
+    let start=if i==0 {0} else {rows[i-1].3 as usize};
+    &arena[start..rows[i].3 as usize]
+}
+// FILE_FULL_DIR_INFO: metadata and variable length UTF-16 components in a single pass.
+fn read(path:&str, arena:&mut Vec<u8>, rows:&mut Vec<Row>,buf:&mut Vec<u8>,f:&Flow,hint:(usize,usize))->Result<(),u32> {
+    f.stage(1)?;
+    let mut wide:Vec<u16>=path.encode_utf16().collect();
+    wide.push(0);
+    let handle=unsafe{CreateFileW(wide.as_ptr(),1,7,std::ptr::null_mut(),3,0x02000000,0)};
+    if handle==usize::MAX {return Err(GetLastError());}
+    let _hold=Handle(handle);
+    if buf.len()!=BATCH_BYTES {*buf=vec![0u8;BATCH_BYTES];}
+    arena.clear();
+    rows.clear();
+    loop {
+        if !fill(handle,buf,f)?{return Ok(());}
+        decode_batch(buf,arena,rows,f,hint)?;
+        if PIPELINED && rows.len()>=32768 {
+            return pipeline(handle,arena,rows,f,hint,std::mem::take(buf));
+        }
+    }
+}
+fn fill(h:usize,buf:&mut Vec<u8>,f:&Flow)->Result<bool,u32>{
+    f.check()?;
+    let ok=unsafe{GetFileInformationByHandleEx(h,14,buf.as_mut_ptr(),buf.len() as u32)};
+    if ok==0 {
+        let error=GetLastError();
+        if error==18{return Ok(false);}
+        return Err(error);
+    }
+    f.check()?;
+    Ok(true)
+}
+// Exactly two buffers circulate. The reader keeps the sole cursor on the open directory.
+// Consumer failure closes both channels before the reader joins and the handle closes.
+fn pipeline(handle:usize,arena:&mut Vec<u8>,rows:&mut Vec<Row>,f:&Flow,hint:(usize,usize),first:Vec<u8>)->Result<(),u32>{
+    std::thread::scope(|scope|{
+        let (free,receive)=mpsc::sync_channel::<Vec<u8>>(2);
+        let (send,ready)=mpsc::sync_channel::<Vec<u8>>(2);
+        free.send(first).unwrap();
+        free.send(vec![0u8;BATCH_BYTES]).unwrap();
+        let query=std::thread::Builder::new().stack_size(393216).spawn_scoped(scope,move||->Result<(),u32>{
+            while let Ok(mut buf)=receive.recv(){
+                if !fill(handle,&mut buf,f)?{return Ok(());}
+                if send.send(buf).is_err(){return Err(995);}
+            }
+            Err(995)
+        }).map_err(|_|8u32)?;
+        let mut status=Ok(());
+        while let Ok(buf)=ready.recv(){
+            status=f.check().and_then(|_|decode_batch(&buf,arena,rows,f,hint));
+            if status.is_err(){break;}
+            // A closed free queue means EOF or failure. Drain ready buffers in order.
+            let _=free.send(buf);
+        }
+        drop(ready);drop(free);
+        let producer=query.join().unwrap();
+        status?;
+        producer
+    })
+}
+fn decode_batch(buf:&[u8],arena:&mut Vec<u8>,rows:&mut Vec<Row>,f:&Flow,hint:(usize,usize))->Result<(),u32>{
+        let mut i=0;
+        loop {
+            if i+68>buf.len(){return Err(13);}
+            let next=u32at(&buf,i) as usize;
+            let len=u32at(&buf,i+60) as usize;
+            if len%2!=0 || len>510 || i+68+len>buf.len(){return Err(13);}
+            let start=arena.len();
+            let mut j=i+68;
+            while j<i+68+len {
+                if buf[j+1]!=0 || buf[j]>=128 {
+                    let mut units=Vec::new();
+                    while j<i+68+len {
+                        units.push(u16::from_le_bytes([buf[j],buf[j+1]]));j+=2;
+                    }
+                    arena.extend_from_slice(String::from_utf16(&units).map_err(|_|1113u32)?.as_bytes());
+                    break;
+                }
+                arena.push(buf[j]);j+=2;
+            }
+            if &arena[start..]!=b"." && &arena[start..]!=b".." {
+                let attrs=u32at(&buf,i+56);
+                let size=if attrs&16!=0 {0} else {u64at(&buf,i+40)};
+                if arena.len()>u32::MAX as usize {return Err(223);}
+                rows.push((size,u64at(&buf,i+24),attrs,arena.len() as u32));
+                if rows.len()==64 && f.tx.is_some(){
+                    let mut data=Vec::with_capacity(4096);
+                    for k in 0..64 {
+                        let r=rows[k];
+                        preview_row(&mut data,name_at(arena,rows,k),r.0,r.1,r.2);
+                    }
+                    f.preview(data)?;
+                }
+                if rows.len()==64{
+                    // The first directory read and 64 provisional rows require no bulk permit.
+                    f.acquire()?;
+                    rows.reserve_exact(hint.0.saturating_sub(64));
+                    arena.reserve_exact(hint.1.saturating_sub(arena.len()));
+                }
+                if rows.len()%65536==0 {trim_heap();}
+            } else {arena.truncate(start);}
+            if next==0 {break;}
+            if next<68+len || next>buf.len()-i {return Err(13);}
+            i+=next;
+        }
+    Ok(())
+}
+
+struct Reader{arena:Vec<u8>, rows:Vec<Row>,buf:Vec<u8>}
+impl Reader{
+    fn new()->Self{Self{arena:Vec::new(),rows:Vec::new(),buf:Vec::new()}}
+    fn scan(&mut self,path:&str,f:&Flow,hint:(usize,usize))->Result<Snapshot,u32>{
+        f.check()?;
+        self.rows.clear();
+        self.arena.clear();
+        read(path,&mut self.arena,&mut self.rows,&mut self.buf,f,hint)?;
+        let arena=&self.arena;
+        let rows=&self.rows;
+        let names=Names{bytes:arena,rows};
+        let workers=if rows.len()<20000 {1} else if arena.len()/rows.len()>=64 {6} else {4};
+        if rows.len()>=20000 {trim_heap();}
+        let order=run(&names,workers,f)?;
+        f.stage(4)?;
+        if rows.len()>=20000 {trim_heap();}
+        let mut snapshot=Snapshot::new();
+        snapshot.frozen.reserve_exact(rows.len()*14);
+        let mut prev:&[u8]=&[];
+        let folders_only=rows.iter().all(|r|r.2&16!=0);
+        let files_only=!folders_only && rows.iter().all(|r|r.2&16==0);
+        for &dir in &[true,false] {
+            if (dir && files_only) || (!dir && folders_only) {continue;}
+            for (pos,&id) in order.iter().enumerate() {
+                if pos%512==0{f.check()?;}
+                let i=id as usize;
+                let r=rows[i];
+                if (r.2&16!=0)==dir {
+                    let name=names.at(i);
+                    snapshot.push(name,(r.0,r.1,r.2),prev);
+                    prev=name;
+                }
+            }
+        }
+        snapshot.finish();
+
+        if self.arena.capacity()>4*1024*1024 {self.arena=Vec::new();}
+        if self.rows.capacity()>150000 {self.rows=Vec::new();}
+        Ok(snapshot)
+    }
+}
+
+// Each watch owns one handle, event, stable OVERLAPPED and fixed DWORD-aligned buffer.
+// No resize or Rust/Rattle access to the output storage while Windows owns the request.
+struct Handle(usize);
+impl Drop for Handle {
+    fn drop(&mut self){unsafe{CloseHandle(self.0);}}
+}
+fn open_dir(path:&str,flags:u32)->Result<Handle,u32>{
+    let mut wide:Vec<u16>=path.encode_utf16().collect();
+    wide.push(0);
+    let h=unsafe{CreateFileW(wide.as_ptr(),0x81,7,null_mut(),3,0x02000000|flags,0)};
+    if h==usize::MAX {return Err(GetLastError());}
+    Ok(Handle(h))
+}
+type Identity=(u32,u32,u32);
+type Stamp=(Identity,u64);
+fn inspect(h:&Handle)->Result<Stamp,u32>{
+    let zero=FileTime{low:0,high:0};
+    let mut info=ByHandleFileInformation{attributes:0,creation_time:zero,last_access_time:zero,last_write_time:zero,
+        volume_serial_number:0,file_size_high:0,file_size_low:0,number_of_links:0,file_index_high:0,file_index_low:0};
+    if unsafe{GetFileInformationByHandle(h.0,&mut info)}==0 {return Err(GetLastError());}
+    if info.attributes&16==0 {return Err(267);}
+    let id=(info.volume_serial_number,info.file_index_high,info.file_index_low);
+    Ok((id,(info.last_write_time.high as u64)<<32|info.last_write_time.low as u64))
+}
+fn stamp(path:&str)->Result<Stamp,u32>{inspect(&open_dir(path,0)?)}
+struct Watch {
+    subtree:bool,
+    dir:Handle, event:Handle,
+    op:*mut Overlapped, buf:Vec<u32>, pending:bool,
+}
+type Updates=Vec<(u32,String)>;
+fn parse_events(data:&[u8],subtree:bool)->Option<Updates>{
+    let mut changes=Vec::new();
+    let mut pos=0;
+    let mut rename=false;
+    loop {
+        if pos+12>data.len(){return None;}
+        let next=u32at(data,pos) as usize;
+        let action=u32at(data,pos+4);
+        let n=u32at(data,pos+8) as usize;
+        if n==0 || n>510 || n%2!=0 || pos+12+n>data.len() || action<1 || action>5 || rename!=(action==5) {return None;}
+        rename=action==4;
+        let mut wide=Vec::with_capacity(n/2);
+        let mut i=pos+12;
+        while i<pos+12+n {
+            let w=u16::from_le_bytes([data[i],data[i+1]]);
+            if w==0 || w==47 || (!subtree && w==92) || w==58 || w==42 || w==63 {return None;}
+            wide.push(w);i+=2;
+        }
+        let name=String::from_utf16(&wide).ok()?;
+        if name=="." || name==".." {return None;}
+        changes.push((action,name));
+        if next==0 {if rename{return None;}return Some(changes);}
+        if next<12+n || next%4!=0 || next>data.len()-pos {return None;}
+        pos+=next;
+    }
+}
+fn blank(event:usize)->Overlapped{
+    Overlapped{internal:0,internal_high:0,offset:0,offset_high:0,event}
+}
+impl Watch {
+    fn start(path:&str,bytes:usize)->Result<(Self,Stamp),u32>{
+        Self::observe(path,bytes,false)
+    }
+    fn observe(path:&str,bytes:usize,subtree:bool)->Result<(Self,Stamp),u32>{
+        let dir=open_dir(path,0x40000000)?;
+        let before=inspect(&dir)?;
+        let handle=unsafe{desk_CreateEventW(null_mut(),1,0,null())};
+        if handle==0 {return Err(GetLastError());}
+        let mut w=Self{subtree,dir,event:Handle(handle),op:Box::into_raw(Box::new(blank(handle))),
+                       buf:vec![0u32;bytes/4],pending:false};
+        w.arm()?;
+        Ok((w,before))
+    }
+    fn arm(&mut self)->Result<(),u32>{
+        assert!(!self.pending);
+        unsafe{*self.op=blank(self.event.0);}
+        let len=(self.buf.len()*4) as u32;
+        let ok=unsafe{desk_ReadDirectoryChangesW(self.dir.0,self.buf.as_mut_ptr() as *mut u8,len,
+                         self.subtree as i32,0x15f,null_mut(),self.op,0)};
+        if ok==0 {return Err(GetLastError());}
+        self.pending=true;
+        Ok(())
+    }
+    fn poll(&mut self)->Result<Option<Updates>,u32>{
+        if !self.pending{return Err(1022);}
+        let status=unsafe{WaitForSingleObject(self.event.0,0)};
+        if status==258 {return Ok(None);}
+        if status!=0 {return Err(GetLastError());}
+        let mut n=0;
+        if unsafe{desk_GetOverlappedResult(self.dir.0,self.op,&mut n,0)}==0 {
+            let code=GetLastError();
+            if code==996 {return Ok(None);}
+            // A terminal overlapped error has already completed the request.
+            self.pending=false;
+            return Err(code);
+        }
+        self.pending=false;
+        if n==0 || n as usize>self.buf.len()*4 {return Err(1022);}
+        let changes={
+            let p=self.buf.as_ptr() as *const u8;
+            let data=unsafe{std::slice::from_raw_parts(p,n as usize)};
+            parse_events(data,self.subtree).ok_or(1022u32)?
+        };
+        self.arm()?;
+        Ok(Some(changes))
+    }
+}
+impl Drop for Watch{
+    fn drop(&mut self){
+        unsafe{
+            if self.pending {
+                let mut n=0;
+                desk_CancelIoEx(self.dir.0,self.op);
+                // Even ERROR_NOT_FOUND from cancellation can mean completion won the race.
+                desk_GetOverlappedResult(self.dir.0,self.op,&mut n,1);
+            }
+            drop(Box::from_raw(self.op));
+        }
+    }
+}
+// FindFirstFileW returns a 592-byte WIN32_FIND_DATAW on x64. Match the actual case.
+fn metadata(path:&str,name:&str)->Result<Option<Meta>,u32>{
+    let mut full:Vec<u16>=path.encode_utf16().collect();
+    if full.last()!=Some(&92u16) {full.push(92);}
+    let off=full.len();
+    full.extend(name.encode_utf16());
+    full.push(0);
+    let mut record=[0u32;148];
+    let f=unsafe{desk_FindFirstFileW(full.as_ptr(),record.as_mut_ptr() as *mut u8)};
+    if f==usize::MAX {
+        let error=GetLastError();
+        if error==2 || error==3 {return Ok(None);}
+        return Err(error);
+    }
+    unsafe{desk_FindClose(f);}
+    let text=unsafe{std::slice::from_raw_parts(record.as_ptr() as *const u16,296)};
+    if text[22..22+full.len()-off]!=full[off..] {return Ok(None);}
+    let attrs=record[0];
+    let size=if attrs&16!=0 {0} else {(record[7] as u64)<<32|record[8] as u64};
+    Ok(Some((size,(record[6] as u64)<<32|record[5] as u64,attrs)))
+}
+
+// Independently decodable pages. Two ten-bit lengths cover every valid UTF-8
+// component from NTFS. Low attributes share the header. Preserve all other bits
+// and full timestamps on demand. The high time word is stored once per page.
+type Meta=(u64,u64,u32);
+const PAGE:usize=192;
+struct Page{data:Vec<u8>,n:usize,start:usize,len:usize,wire:usize,epoch:u32}
+struct Snapshot {pages:Vec<Page>,n:usize,frozen:Vec<u8>}
+fn natural(raw:&[u8],key:&mut Vec<u8>){
+    key.clear();
+    if raw.is_ascii(){encode(raw,key);}
+    else{encode(std::str::from_utf8(raw).unwrap().to_lowercase().as_bytes(),key);}
+}
+fn compare(raw:&[u8],attr:u32,want:&[u8],dir:bool,key:&[u8],scratch:&mut Vec<u8>)->std::cmp::Ordering{
+    let folder=attr&16!=0;
+    if folder!=dir {return dir.cmp(&folder);}
+    natural(raw,scratch);
+    let cmp=scratch.as_slice().cmp(key);
+    if cmp==std::cmp::Ordering::Equal {raw.cmp(want)} else {cmp}
+}
+impl Page {
+    fn new(start:usize)->Self{Self{data:Vec::new(),n:0,start,len:0,wire:0,epoch:0}}
+    fn push(&mut self,dst:&mut Vec<u8>,name:&[u8],m:Meta,prev:&[u8]){
+        let mut prefix=0;
+        if self.n!=0 {
+            let n=prev.len().min(name.len());
+            while prefix<n && prev[prefix]==name[prefix] {prefix+=1;}
+        }
+        let high=(m.1>>32) as u32;
+        if self.n==0 {self.epoch=high;}
+        // In suffix mode the attribute byte holds a seven-bit common tail
+        // length and a directory bit. Zero is the escape to full attributes.
+        let mut tail=0;
+        if self.n!=0 && (m.2==32 || m.2==16){
+            let max=(prev.len().min(name.len())-prefix).min(127);
+            while tail<max && name[name.len()-1-tail]==prev[prev.len()-1-tail]{tail+=1;}
+        }
+        let mut flags=prefix as u32 | (((name.len()-prefix-tail) as u32)<<10);
+        if tail!=0{
+            flags|=1<<28 | ((tail as u32)<<20);
+            if m.2==16 {flags|=1<<27;}
+        }else if m.2>255 {flags|=1<<28;}
+        else{flags|=m.2<<20;}
+        if high!=self.epoch {flags|=1<<29;}
+        if m.0!=0 {flags|=1<<30;}
+        if m.0>u32::MAX as u64 {flags|=1<<31;}
+        dst.extend_from_slice(&flags.to_le_bytes());
+        dst.extend_from_slice(&(m.1 as u32).to_le_bytes());
+        if m.2>255 {dst.extend_from_slice(&m.2.to_le_bytes());}
+        if high!=self.epoch {dst.extend_from_slice(&high.to_le_bytes());}
+        if m.0!=0 {dst.extend_from_slice(&(m.0 as u32).to_le_bytes());}
+        if m.0>u32::MAX as u64 {dst.extend_from_slice(&((m.0>>32) as u32).to_le_bytes());}
+        dst.extend_from_slice(&name[prefix..name.len()-tail]);
+        self.len=dst.len()-self.start;
+        self.wire+=24+name.len();
+        self.n+=1;
+    }
+    fn decode(&self,frozen:&[u8],pos:&mut usize,name:&mut Vec<u8>)->Meta{
+        let p=*pos;
+        let b=if self.data.is_empty(){&frozen[self.start..self.start+self.len]}else{&self.data};
+        let bits=u32at(b,p);
+        let count=((bits>>10)&1023) as usize;
+        *pos+=8;
+        let code=(bits>>20)&255;
+        let mut tail=0;
+        let attr=if bits&(1<<28)==0 {code}
+                 else if code==0 {*pos+=4;u32at(b,*pos-4)}
+                 else {tail=(code&127) as usize;if code&128==0{32}else{16}};
+        let high=if bits&(1<<29)!=0 {*pos+=4;u32at(b,*pos-4)}else{self.epoch};
+        let ts=u32at(b,p+4) as u64 | ((high as u64)<<32);
+        let size=if bits&(1<<31)!=0 {*pos+=8;u64at(b,*pos-8)}
+                 else if bits&(1<<30)!=0 {*pos+=4;u32at(b,*pos-4) as u64}else{0};
+        let prefix=(bits&1023) as usize;
+        if tail==0{
+            name.truncate(prefix);
+            name.extend_from_slice(&b[*pos..*pos+count]);
+        }else{
+            let old=name.len();
+            let size=prefix+count+tail;
+            if size>old {name.resize(size,0);}
+            name.copy_within(old-tail..old,prefix+count);
+            name.truncate(size);
+            name[prefix..prefix+count].copy_from_slice(&b[*pos..*pos+count]);
+        }
+        *pos+=count;
+        (size,ts,attr)
+    }
+}
+impl Snapshot {
+    fn new()->Self{Self{pages:Vec::new(),n:0,frozen:Vec::new()}}
+    fn push(&mut self,name:&[u8],meta:Meta,prev:&[u8]){
+        if self.n%PAGE==0 {
+            self.pages.push(Page::new(self.frozen.len()));
+        }
+        self.pages.last_mut().unwrap().push(&mut self.frozen,name,meta,prev);
+        self.n+=1;
+    }
+    fn finish(&mut self){
+        self.frozen.shrink_to_fit();
+        self.pages.shrink_to_fit();
+    }
+    fn bytes(&self)->usize{
+        let mut bytes=self.frozen.capacity()+self.pages.capacity()*std::mem::size_of::<Page>();
+        for p in &self.pages{bytes+=p.data.capacity();}
+        bytes
+    }
+    fn select(&self,mut skip:usize,mut take:usize,out:&mut Vec<u8>){
+        if skip==0 && take>=self.n {
+            let mut size=0;
+            for p in &self.pages {size+=p.wire;}
+            out.reserve_exact(size);
+        }
+        let mut name=Vec::with_capacity(128);
+        for page in &self.pages {
+            if take==0 {break;}
+            if skip>=page.n {skip-=page.n;continue;}
+            let mut at=0;
+            name.clear();
+            for _ in 0..skip {page.decode(&self.frozen,&mut at,&mut name);}
+            let amount=take.min(page.n-skip);
+            for _ in 0..amount {
+                let m=page.decode(&self.frozen,&mut at,&mut name);
+                out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                out.extend_from_slice(&m.0.to_le_bytes());
+                out.extend_from_slice(&m.1.to_le_bytes());
+                out.extend_from_slice(&m.2.to_le_bytes());
+                out.extend_from_slice(&name);
+            }
+            take-=amount;skip=0;
+        }
+    }
+    // Locate a page by its first row. Only the affected page is decompressed for editing.
+    fn edit(&mut self,want:&[u8],dir:bool,put:Option<Meta>)->bool{
+        let mut key=Vec::new();
+        natural(want,&mut key);
+        let mut scratch=Vec::new();
+        let mut name=Vec::new();
+        let mut lo=0;
+        let mut hi=self.pages.len();
+        while lo<hi{
+            let mid=(lo+hi)/2;
+            let mut at=0;
+            let m=self.pages[mid].decode(&self.frozen,&mut at,&mut name);
+            if compare(&name,m.2,want,dir,&key,&mut scratch)==std::cmp::Ordering::Greater{hi=mid;}else{lo=mid+1;}
+        }
+        let i=lo.saturating_sub(1);
+        if self.pages.is_empty(){
+            if let Some(m)=put {self.push(want,m,&[]);self.finish();return true;}
+            return false;
+        }
+        let mut at=0;
+        let mut found=false;
+        let mut index=0;
+        let page=&self.pages[i];
+        for j in 0..page.n {
+            let m=page.decode(&self.frozen,&mut at,&mut name);
+            let cmp=compare(&name,m.2,want,dir,&key,&mut scratch);
+            if cmp==std::cmp::Ordering::Equal {found=true;index=j;break;}
+            if cmp==std::cmp::Ordering::Greater {break;}
+            index=j+1;
+        }
+        if !found && put.is_none(){return false;}
+        let mut replaced=Snapshot::new();
+        let mut prev=Vec::new();
+        at=0;
+        for j in 0..=page.n {
+            if index==j {
+                if let Some(m)=put {
+                    replaced.push(want,m,&prev);prev.clear();prev.extend_from_slice(want);
+                }
+            }
+            if j==page.n{break;}
+            let m=page.decode(&self.frozen,&mut at,&mut name);
+            if found && index==j {continue;}
+            replaced.push(&name,m,&prev);
+            prev.clear();prev.extend_from_slice(&name);
+        }
+        replaced.finish();
+        self.n=self.n-page.n+replaced.n;
+        self.pages.remove(i);
+        // Edited pages own their bytes. Keep counting the original arena until eviction.
+        while let Some(mut p)=replaced.pages.pop(){
+            p.data=replaced.frozen[p.start..p.start+p.len].to_vec();
+            self.pages.insert(i,p);
+        }
+        if self.pages.is_empty(){self.frozen=Vec::new();}
+        true
+    }
+    fn patch(&mut self,path:&str,updates:&Updates)->bool{
+        // Collapse successive updates to a single exact name. Renames need both names.
+        for i in 0..updates.len(){
+            let (action,name)=&updates[i];
+            if updates[i+1..].iter().any(|it|it.1==*name){continue;}
+            let meta=match metadata(path,name){Ok(m)=>m,Err(_)=>return false};
+            let bytes=name.as_bytes();
+            if let Some(m)=meta{
+                let dir=m.2&16!=0;
+                if *action!=3 {self.edit(bytes,!dir,None);}
+                if !self.edit(bytes,dir,Some(m)){return false;}
+            }else{
+                if *action!=2 && *action!=4 {return false;}
+                if !self.edit(bytes,false,None) && !self.edit(bytes,true,None){
+                    // A file created and removed within this batch was never in the listing.
+                    if !updates[..i].iter().any(|e|(e.0==1 || e.0==5) && e.1==*name){return false;}
+                }
+            }
+        }
+        true
+    }
+}
+
+// The coordinator owns OS watches and publishes immutable completed snapshots.
+// Only rows and data cross the channel. Worker completion is drained before reuse.
+use std::sync::{Mutex,Condvar,Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+// Keep common requests inline so the parked input thread owns no heap frames.
+struct Request{n:usize,small:[u8;256],large:Vec<u8>}
+impl Request{
+    fn bytes(&self)->&[u8]{
+        if self.n<=256 {&self.small[..self.n]}else{&self.large}
+    }
+}
+enum Message {
+    Input(Request),
+    Preview(usize,Vec<u8>),
+    Finished(usize,Result<Snapshot,u32>),
+    End,
+}
+// All changes that can wake a waiter are made under this mutex. The guard
+// never spans a filesystem operation, channel send, allocation or thread join.
+struct Permit{owner:Mutex<usize>,change:Condvar}
+impl Permit{
+    fn new()->Self{Self{owner:Mutex::new(0),change:Condvar::new()}}
+    fn cancel(&self,stop:&AtomicBool){
+        let guard=self.owner.lock().unwrap();
+        stop.store(true,Ordering::Release);
+        drop(guard);
+        self.change.notify_all();
+    }
+    fn release(&self,id:usize){
+        let mut guard=self.owner.lock().unwrap();
+        if *guard==id{
+            *guard=0;
+            drop(guard);
+            self.change.notify_all();
+        }
+    }
+}
+struct Flow{
+    stop:Arc<AtomicBool>,
+    step:Arc<AtomicUsize>,
+    // Only one published or retiring work item can hold bulk scratch.
+    // The coordinator releases this permit after joining its owner.
+    bulk:Arc<Permit>,
+    id:usize,
+    tx:Option<mpsc::SyncSender<Message>>,
+}
+impl Flow{
+    fn sync()->Self{Self{stop:Arc::new(AtomicBool::new(false)),step:Arc::new(AtomicUsize::new(0)),bulk:Arc::new(Permit::new()),id:0,tx:None}}
+    fn check(&self)->Result<(),u32>{
+        if self.stop.load(Ordering::Acquire){Err(995)}else{Ok(())}
+    }
+    fn stage(&self,n:usize)->Result<(),u32>{
+        self.step.store(n,Ordering::Release);
+        self.check()
+    }
+    fn acquire(&self)->Result<(),u32>{
+        if self.id==0{return Ok(());}
+        let mut guard=self.bulk.owner.lock().unwrap();
+        while *guard!=0 {
+            self.check()?;
+            guard=self.bulk.change.wait(guard).unwrap();
+        }
+        self.check()?;
+        *guard=self.id;
+        Ok(())
+    }
+    fn preview(&self,data:Vec<u8>)->Result<(),u32>{
+        self.check()?;
+        if let Some(t)=&self.tx {
+            if t.send(Message::Preview(self.id,data)).is_err(){return Err(995);}
+        }
+        Ok(())
+    }
+}
+fn preview_row(out:&mut Vec<u8>,name:&[u8],size:u64,time:u64,attr:u32){
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&time.to_le_bytes());
+    out.extend_from_slice(&attr.to_le_bytes());
+    out.extend_from_slice(name);
+}
+
+const HIT:u64=1;
+const MISS:u64=2;
+const FORCED:u64=3;
+const PATCH:u64=4;
+const OVERFLOW:u64=5;
+const BURST:u64=6;
+const REPLACED:u64=7;
+const RESCAN:u64=8;
+const RACE:u64=9;
+const BYPASS:u64=10;
+const EXPIRED:u64=11;
+const ERROR:u64=12;
+struct Listing{path:String,watch:Watch,stamp:Stamp,age:Instant,rows:Snapshot,charge:usize}
+struct Cache{
+    tree:tree_index::Index,
+    reader:Reader,items:Vec<Listing>,bytes:usize,budget:usize,limit:usize,ttl:u64,buffer:usize,
+    scans:u64,evicted:u64,lost:u64,last:Instant,dirty:bool
+}
+type Outcome=(u64,usize,usize);
+impl Cache{
+    fn new()->Self{
+        Self{tree:tree_index::Index::new(),reader:Reader::new(),items:Vec::new(),bytes:0,budget:8388608,limit:8,ttl:60000,buffer:65536,
+            scans:0,evicted:0,lost:0,last:Instant::now(),dirty:false}
+    }
+    fn remove(&mut self,i:usize)->Listing{
+        let item=self.items.remove(i);
+        self.bytes-=item.charge;
+        item
+    }
+    fn store(&mut self,mut item:Listing)->bool{
+        item.charge=item.rows.bytes()+self.buffer+item.path.capacity()+std::mem::size_of::<Listing>()+512;
+        if item.charge>self.budget || self.limit==0 {return false;}
+        while self.bytes+item.charge>self.budget || self.items.len()>=self.limit{
+            self.remove(0);
+            self.evicted+=1;
+        }
+        self.bytes+=item.charge;
+        self.items.push(item);
+        true
+    }
+    fn trim(&mut self){
+        self.reader=Reader::new();
+        trim_heap();
+        self.dirty=false;
+    }
+    fn idle(&mut self){
+        let mut i=0;
+        let mut expired=false;
+        while i<self.items.len(){
+            if self.items[i].age.elapsed().as_millis()>=self.ttl as u128{
+                self.remove(i);expired=true;
+            }else{i+=1;}
+        }
+        if self.dirty && self.last.elapsed().as_millis()>=350 {self.trim();}
+        else if expired {trim_heap();}
+    }
+    fn update(&mut self,item:&mut Listing)->Result<usize,u64>{
+        if item.age.elapsed().as_millis()>=self.ttl as u128 {return Err(EXPIRED);}
+        let mut count=0;
+        for _ in 0..16 {
+            let state=stamp(&item.path).map_err(|_|REPLACED)?;
+            if state.0!=item.stamp.0 {return Err(REPLACED);}
+            match item.watch.poll(){
+                Ok(None)=>{
+                    if count==0 && state!=item.stamp {return Err(RESCAN);}
+                    item.stamp=state;
+                    return Ok(count);
+                }
+                Ok(Some(events))=>{
+                    count+=events.len();
+                    if count>128 {return Err(BURST);}
+                    if !item.rows.patch(&item.path,&events) {return Err(RESCAN);}
+                }
+                Err(1022)=>{self.lost+=1;return Err(OVERFLOW);}
+                Err(_)=>return Err(RESCAN)
+            }
+        }
+        Err(RESCAN)
+    }
+    fn listing(&mut self,path:&str,skip:usize,take:usize,force:bool,scope:u8,words:&[&[u8]],out:&mut Vec<u8>)->Result<Outcome,u32>{
+        if path.as_bytes().contains(&0) || path.len()<3 || !(path.starts_with("\\\\") ||
+            (path.as_bytes()[1]==58 && (path.as_bytes()[2]==92 || path.as_bytes()[2]==47))){return Err(123);}
+        let mut reason=MISS;
+        // An alias must be independently accessible and name the same live local object.
+        // Never fold case or remove path components before opening the requested spelling.
+        let mut slot=self.items.iter().position(|e|e.path==path);
+        if slot.is_none() && !self.items.is_empty() && path.as_bytes()[1]==58 {
+            let id=stamp(path)?.0;
+            if id.0!=0 && (id.1!=0 || id.2!=0){
+                slot=self.items.iter().position(|e|e.stamp.0==id && e.path.as_bytes()[1]==58 &&
+                    e.path.as_bytes()[0].to_ascii_lowercase()==path.as_bytes()[0].to_ascii_lowercase());
+            }
+        }
+        if let Some(i)=slot{
+            let mut item=self.remove(i);
+            if item.path!=path {item.path=path.to_string();}
+            if force {reason=FORCED;}
+            else {
+                match self.update(&mut item){
+                    Ok(events)=>{
+                        let n=folder_filter::select(&item.rows,skip,take,scope,words,out);
+                        let kept=self.store(item);
+                        if events!=0 {self.dirty=true; self.last=Instant::now();}
+                        return Ok((if !kept {BYPASS} else if events==0 {HIT} else {PATCH},n,events));
+                    }
+                    Err(code)=>reason=code
+                }
+            }
+        }
+        for _ in 0..3 {
+            let (mut watch,before)=Watch::start(path,self.buffer)?;
+            self.scans+=1;
+            self.dirty=true;
+            let got=self.reader.scan(path,&Flow::sync(),(0,0));
+            self.last=Instant::now();
+            let rows=got?;
+            let state=stamp(path)?;
+            if state!=before || watch.poll()?.is_some(){reason=RACE;continue;}
+            let n=folder_filter::select(&rows,skip,take,scope,words,out);
+            let entry=Listing{path:path.to_string(),watch,stamp:state,age:Instant::now(),rows,charge:0};
+            if !self.store(entry){reason=BYPASS;}
+            return Ok((reason,n,0));
+        }
+        Err(1237)
+    }
+    fn execute(&mut self,b:&[u8],out:&mut Vec<u8>)->Result<Outcome,u32>{
+        if b.len()<9 {return Err(87);}
+        let x=u32at(b,1) as usize;
+        let y=u32at(b,5) as usize;
+        match b[0]{
+            0|1=>{
+                let path=std::str::from_utf8(&b[9..]).map_err(|_|1113u32)?;
+                return self.listing(path,x,y,b[0]==1,0,&[],out);
+            }
+            10|11=>return folder_filter::request(self,&b[9..],x,y,b[0]==11,out),
+            12|13=>return self.tree.request(&b[9..],x,y,b[0]==13,out),
+            2=>self.trim(),
+            3=>{self.tree=tree_index::Index::new();self.items.clear();self.bytes=0;self.trim();}
+            4=>{}
+            5=>{
+                if b.len()!=17 || y>64 || !self.items.is_empty(){return Err(87);}
+                let size=u32at(b,13) as usize;
+                if size<256 || size>65536 || size%4!=0{return Err(87);}
+                self.budget=x;self.limit=y;self.ttl=u32at(b,9) as u64;self.buffer=size;
+            }
+            _=>return Err(87)
+        }
+        Ok((0,0,0))
+    }
+}
+
+// A single coordinator serializes cancellation, completion and publication.
+// The reader and sort workers never own the active directory watch.
+const STARTED:u64=13;
+const PREVIEW:u64=14;
+const READY:u64=15;
+const CANCELLING:u64=16;
+const CANCELLED:u64=17;
+const STALE:u64=18;
+const FAILED:u64=19;
+const PROGRESS:u64=20;
+const BUSY:u64=21;
+const QUEUED:u64=22;
+const UNCACHED:u64=23;
+
+struct Active{
+    id:usize,path:String,watch:Watch,before:Stamp,stop:Arc<AtomicBool>,step:Arc<AtomicUsize>,
+    handle:Option<std::thread::JoinHandle<()>>
+}
+type Sender=mpsc::SyncSender<Message>;
+fn begin(id:usize,path:String,cache:&mut Cache,tx:&Sender,bulk:&Arc<Permit>)->Result<Active,u32>{
+    let (watch,before)=Watch::start(&path,cache.buffer)?;
+    let stop=Arc::new(AtomicBool::new(false));
+    let step=Arc::new(AtomicUsize::new(0));
+    let flow=Flow{stop:stop.clone(),step:step.clone(),bulk:bulk.clone(),id,tx:Some(tx.clone())};
+    // Use measured sizes only as capacity hints. Enumerate again even on an exact hit.
+    let mut hint=(0usize,0usize);
+    if let Some(e)=cache.items.iter().find(|e|e.path==path && e.stamp.0==before.0){
+        let mut wire=0;
+        for page in &e.rows.pages{wire+=page.wire;}
+        let names=wire.saturating_sub(e.rows.n*24);
+        hint=((e.rows.n+e.rows.n/32+64).min(1048576),(names+names/32+1024).min(32*1024*1024));
+    }
+    let dir=path.clone();
+    let send=tx.clone();
+    let handle=std::thread::Builder::new().stack_size(393216).spawn(move||{
+        let got=Reader::new().scan(&dir,&flow,hint);
+        trim_heap();
+        let _=send.send(Message::Finished(id,got));
+    }).map_err(|_|8u32)?;
+    cache.scans+=1;
+    Ok(Active{id,path,watch,before,stop,step,handle:Some(handle)})
+}
+fn prior(cache:&Cache,b:&[u8],out:&mut Vec<u8>)->Result<usize,u32>{
+    let path=std::str::from_utf8(&b[9..]).map_err(|_|1113u32)?;
+    if path.as_bytes().contains(&0) || path.len()<3 || !(path.starts_with("\\\\") ||
+        (path.as_bytes()[1]==58 && (path.as_bytes()[2]==92 || path.as_bytes()[2]==47))){return Err(123);}
+    // Open the requested spelling before serving a same-volume alias.
+    let id=stamp(path)?.0;
+    let item=cache.items.iter().find(|e|e.stamp.0==id && (e.path==path ||
+        (id.0!=0 && (id.1!=0 || id.2!=0) && e.path.as_bytes()[1]==58 && path.as_bytes()[1]==58 &&
+        e.path.as_bytes()[0].to_ascii_lowercase()==path.as_bytes()[0].to_ascii_lowercase()))).ok_or(1168u32)?;
+    if item.age.elapsed().as_millis()>=cache.ttl as u128{return Err(1168);}
+    item.rows.select(u32at(b,1) as usize,(u32at(b,5) as usize).min(256),out);
+    Ok(item.rows.n)
+}
+fn publish(cache:&mut Cache,mut a:Active,result:Result<Snapshot,u32>,out:&mut Vec<u8>)->Result<(u64,usize),u32>{
+    let mut rows=result?;
+    // Keep sub-8 KiB cache allocations on the coordinator. Otherwise a tiny page
+    // directory can pin the departed worker's entire allocator segment until eviction.
+    if rows.pages.capacity()*std::mem::size_of::<Page>()<=8192{
+        let mut pages=Vec::with_capacity(rows.pages.len());
+        for p in rows.pages {pages.push(p);}
+        rows.pages=pages;
+    }
+    if rows.frozen.capacity()<=8192{rows.frozen=rows.frozen.as_slice().to_vec();}
+    if stamp(&a.path)?!=a.before {return Err(1237);}
+    match a.watch.poll(){
+        Ok(None)=>{}
+        Err(1022)=>{cache.lost+=1;return Err(1237);}
+        Err(code)=>return Err(code),
+        Ok(Some(_))=>return Err(1237)
+    }
+    let n=rows.n;
+    rows.select(0,64,out);
+    let id=a.before.0;
+    let mut i=0;
+    while i<cache.items.len(){
+        let e=&cache.items[i];
+        if e.path==a.path || (id.0!=0 && (id.1!=0 || id.2!=0) && e.stamp.0==id &&
+            e.path.as_bytes()[1]==58 && a.path.as_bytes()[1]==58 &&
+            e.path.as_bytes()[0].to_ascii_lowercase()==a.path.as_bytes()[0].to_ascii_lowercase()){
+            cache.remove(i);
+        }else{i+=1;}
+    }
+    let kept=cache.store(Listing{path:a.path,watch:a.watch,stamp:a.before,age:Instant::now(),rows,charge:0});
+    Ok((if kept{READY}else{UNCACHED},n))
+}
+fn reply(cache:&Cache,mode:u64,n:usize,tag:usize,error:u32,out:&mut Vec<u8>,start:Instant){
+    let values=[mode,n as u64,tag as u64,(out.len()-88) as u64,cache.items.len() as u64,
+                cache.bytes as u64,cache.evicted,cache.scans,cache.lost,error as u64,start.elapsed().as_nanos() as u64];
+    for i in 0..11 {out[8*i..8*i+8].copy_from_slice(&values[i].to_le_bytes());}
+    let mut stdout=io::stdout();
+    if stdout.write_all(out).is_err() || stdout.flush().is_err(){std::process::exit(1);}
+    out.truncate(88);
+}
+fn main(){
+    let (tx,rx)=mpsc::sync_channel::<Message>(8);
+    let inbox=tx.clone();
+    let input=std::thread::Builder::new().stack_size(393216).spawn(move ||{
+        let mut stream=io::stdin();
+        loop{
+            let mut h=[0u8;4];
+            if stream.read_exact(&mut h).is_err(){break;}
+            let n=u32::from_le_bytes(h) as usize;
+            if n==0 || n>262144{break;}
+            let mut data=Request{n,small:[0u8;256],large:Vec::new()};
+            let read=if n<=256 {stream.read_exact(&mut data.small[..n])}else{
+                data.large=vec![0u8;n];
+                stream.read_exact(&mut data.large)
+            };
+            if read.is_err() || inbox.send(Message::Input(data)).is_err(){break;}
+        }
+        let _=inbox.send(Message::End);
+    }).unwrap();
+    let mut cache=Cache::new();
+    let mut out=vec![0u8;88];
+    let mut running:Vec<Active>=Vec::with_capacity(2);
+    let bulk=Arc::new(Permit::new());
+    let mut waiting:Option<(usize,String)>=None;
+    let mut last=0;
+    let mut done=false;
+    loop{
+        cache.idle();
+        if done && running.is_empty(){break;}
+        if running.len()<2 && !done{
+            if let Some((id,path))=waiting.take(){
+                let start=Instant::now();
+                match begin(id,path,&mut cache,&tx,&bulk){
+                    Ok(job)=>{running.push(job);reply(&cache,STARTED,0,id,0,&mut out,start);}
+                    Err(e)=>reply(&cache,FAILED,0,id,e,&mut out,start)
+                }
+            }
+        }
+        let msg=match rx.recv_timeout(Duration::from_millis(100)){
+            Ok(m)=>m,
+            Err(mpsc::RecvTimeoutError::Timeout)=>continue,
+            Err(mpsc::RecvTimeoutError::Disconnected)=>break
+        };
+        let start=Instant::now();
+        match msg{
+            Message::End=>{
+                done=true;waiting=None;
+                for a in &running {bulk.cancel(&a.stop);}
+            }
+            Message::Preview(id,rows)=>{
+                if let Some(a)=running.iter().find(|e|e.id==id) {
+                    if a.id==id && !a.stop.load(Ordering::Acquire){
+                        out.extend_from_slice(&rows);
+                        reply(&cache,PREVIEW,64,id,0,&mut out,start);
+                    }
+                }
+            }
+            Message::Finished(id,result)=>{
+                // New listings may publish before a superseded kernel call returns.
+                let pos=running.iter().position(|a|a.id==id).unwrap();
+                let mut a=running.remove(pos);
+                a.handle.take().unwrap().join().unwrap();
+                let (mode,n,error)=if a.stop.load(Ordering::Acquire){
+                    drop(result);drop(a);
+                    (CANCELLED,0,995)
+                }else{
+                    match publish(&mut cache,a,result,&mut out){
+                        Ok((m,n))=>(m,n,0),
+                        Err(e)=>(FAILED,0,e)
+                    }
+                };
+                cache.dirty=true;cache.last=Instant::now();
+                trim_heap();
+                bulk.release(id);
+                if !done{reply(&cache,mode,n,id,error,&mut out,start);}
+            }
+            Message::Input(frame)=>{
+                let b=frame.bytes();
+                if b.len()<9 {reply(&cache,ERROR,0,0,87,&mut out,start);continue;}
+                let id=u32at(&b,1) as usize;
+                match b[0]{
+                    6=>{
+                        let path=match std::str::from_utf8(&b[9..]){
+                            Ok(p)=>p,
+                            Err(_)=>{reply(&cache,FAILED,0,id,1113,&mut out,start);continue;}
+                        };
+                        if id<=last || path.as_bytes().contains(&0) || path.len()<3 || !(path.starts_with("\\\\") ||
+                            (path.as_bytes()[1]==58 && (path.as_bytes()[2]==92 || path.as_bytes()[2]==47))){
+                            reply(&cache,FAILED,0,id,87,&mut out,start);continue;
+                        }
+                        last=id;
+                        for a in &running{bulk.cancel(&a.stop);}
+                        if let Some((old,_))=waiting.take(){reply(&cache,CANCELLED,0,old,995,&mut out,start);}
+                        if running.len()==2 {reply(&cache,QUEUED,0,id,0,&mut out,start);}
+                        waiting=Some((id,path.to_string()));
+                    }
+                    7|9=>{
+                        if let Some(a)=running.iter().find(|e|e.id==id){
+                            if a.id==id{
+                                if b[0]==7{bulk.cancel(&a.stop);}
+                                let m=if b[0]==7 {CANCELLING} else {PROGRESS};
+                                reply(&cache,m,a.step.load(Ordering::Acquire),id,0,&mut out,start);continue;
+                            }
+                        }
+                        if waiting.as_ref().map(|e|e.0)==Some(id){
+                            if b[0]==7 {waiting=None;reply(&cache,CANCELLED,0,id,995,&mut out,start);}
+                            else {reply(&cache,PROGRESS,0,id,0,&mut out,start);}
+                        }else{reply(&cache,ERROR,0,id,1168,&mut out,start);}
+                    }
+                    8=>match prior(&cache,&b,&mut out){
+                        Ok(n)=>reply(&cache,STALE,n,0,0,&mut out,start),
+                        Err(e)=>reply(&cache,ERROR,0,0,e,&mut out,start)
+                    }
+                    _=>{
+                        if !running.is_empty() && b[0]!=4 {reply(&cache,BUSY,0,0,170,&mut out,start);continue;}
+                        match cache.execute(&b,&mut out){
+                            Ok((m,n,k))=>reply(&cache,m,n,k,0,&mut out,start),
+                            Err(e)=>{out.truncate(88);reply(&cache,ERROR,0,0,e,&mut out,start);}
+                        }
+                        if out.capacity()>262144 {out=vec![0u8;88];trim_heap();cache.dirty=true;}
+                    }
+                }
+            }
+        }
+    }
+    let _=input.join();
+}

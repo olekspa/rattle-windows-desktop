@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+mod search;
+mod apps;
+mod taskbar;
+
+use std::time::Instant;
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+
+fn digest(mut h: u64, rows: &[u32]) -> u64 {
+    for x in rows {
+        h = h.wrapping_mul(16777619) ^ (*x as u64 + 1);
+    }
+    h.wrapping_mul(16777619) ^ rows.len() as u64
+}
+
+fn run(n: usize, rounds: usize) {
+    let mut data = Vec::new();
+    let mut catalog = Vec::new();
+    let mut snapshot = Vec::new();
+    for i in 0..n {
+        let title = match i % 7 {
+            0 => "window",
+            1 => "window manager",
+            2 => "weekly schedule — window editor",
+            3 => "keywindow notes",
+            4 => "нотатки 📁 грудень",
+            5 => "research notes - terminal",
+            _ => "research notebook",
+        };
+        data.push(search::Entry { id: i as u64, title: wide(title),
+            detail: wide(if i % 3 == 0 { "editor.exe display 1" } else { "app.exe display 2" }) });
+        catalog.push(apps::App::new(wide(&format!("sample package group!{}", n-i)),
+                                   (i%2) as u32 + if i%(n/64) == 0 { 2 } else { 0 }));
+        snapshot.push(((i%16) as u32, ((i*7919)%65537) as u64, i as u32));
+    }
+    let mut queries = Vec::new();
+    for s in ["w", "window", "notes", "editor window", "missing title", "2 display", "📁 гру", "research"] {
+        queries.push(wide(s));
+    }
+    for kind in 0..5 {
+        let mut h = 0u64;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            if kind == 3 {
+                apps::join(&mut catalog, &mut data);
+                for item in &catalog { h = h.wrapping_mul(16777619) ^ item.visible as u64; }
+            } else if kind == 2 || kind == 4 {
+                let displays = if kind == 2 { 16 } else { 3 };
+                for group in taskbar::groups(&snapshot, displays) { h = digest(h, &group); }
+            } else {
+                for q in &queries {
+                    let rows = if kind == 0 { search::matches(&data, q) }
+                               else { apps::matches(&catalog, &data, q, 1) };
+                    h = digest(h, &rows);
+                }
+            }
+        }
+        let elapsed = start.elapsed().as_nanos() as u64;
+        let ops = if kind < 2 { rounds * queries.len() } else { rounds };
+        println!("{} {} {} {} {}", n, kind, ops, elapsed, h);
+        if kind == 3 {
+            for i in 0..snapshot.len() { snapshot[i].0 = (i%3) as u32; }
+        }
+    }
+}
+
+fn main() {
+    run(256, 90);
+    run(4096, 8);
+}

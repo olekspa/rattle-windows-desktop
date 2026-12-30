@@ -1,0 +1,117 @@
+// The desktop sends scope, path, NUL, query after the ordinary skip/take header.
+// Keep the cache independent of the query. Walk the compressed snapshot in its
+// natural order and materialize only the requested 64 matches, even on bypass.
+use super::{Cache, Outcome, Snapshot, preview_row};
+
+pub fn request(cache: &mut Cache, extra: &[u8], skip: usize, take: usize,
+               force: bool, out: &mut Vec<u8>) -> Result<Outcome, u32> {
+    if extra.is_empty() || extra[0] > 2 || take == 0 || take > 64 { return Err(87); }
+    let end = extra[1..].iter().position(|b| *b == 0).ok_or(87u32)? + 1;
+    let tail = &extra[end + 1..];
+    if end > 1041 || tail.len() > 960 || tail.contains(&0) { return Err(87); }
+    let path = std::str::from_utf8(&extra[1..end]).map_err(|_| 1113u32)?;
+    let text = std::str::from_utf8(tail).map_err(|_| 1113u32)?.to_lowercase();
+    let mut words = Vec::new();
+    for word in text.as_bytes().split(|c| *c <= 32) {
+        if !word.is_empty() { words.push(word); }
+    }
+    cache.listing(path, skip, take, force, extra[0], &words, out)
+}
+
+pub fn contains(text: &[u8], word: &[u8]) -> bool {
+    if word.len() > text.len() { return false; }
+    for i in 0..=text.len() - word.len() {
+        if text[i] == word[0] && text[i..i + word.len()] == *word { return true; }
+    }
+    false
+}
+
+fn matches(raw: &[u8], attr: u32, size: u64, words: &[&[u8]], lower: &mut Vec<u8>) -> bool {
+    if words.is_empty() { return true; }
+    lower.clear();
+    if raw.is_ascii() {
+        lower.extend_from_slice(raw);
+        lower.make_ascii_lowercase();
+    } else {
+        let s = match std::str::from_utf8(raw) { Ok(s) => s, Err(_) => return false };
+        lower.extend_from_slice(s.to_lowercase().as_bytes());
+    }
+    matches_lower(lower,attr,size,words)
+}
+
+pub fn matches_lower(lower:&[u8], attr:u32, size:u64, words:&[&[u8]]) -> bool {
+    if matches_raw(lower,attr,size,words) {return true;}
+    if lower.is_ascii() {return false;}
+    // An additional forgiving search key, never used for path identity or exact matches.
+    let text=match std::str::from_utf8(lower){Ok(s)=>s,Err(_)=>return false};
+    let mut plain=String::new();
+    for c in text.chars() {
+        let ch=match c {
+            'á'|'à'|'â'|'ä'|'ã'|'å'=>'a', 'é'|'è'|'ê'|'ë'=>'e',
+            'í'|'ì'|'î'|'ï'=>'i', 'ó'|'ò'|'ô'|'ö'|'õ'|'ø'=>'o',
+            'ú'|'ù'|'û'|'ü'=>'u','ý'|'ÿ'=>'y','ç'=>'c','ñ'=>'n',
+            _=>c,
+        };
+        plain.push(ch);
+    }
+    matches_raw(plain.as_bytes(),attr,size,words)
+}
+
+fn matches_raw(lower:&[u8], attr:u32, size:u64, words:&[&[u8]]) -> bool {
+    // Match the visible metadata as well. Most filename misses should not
+    // have to format a byte count, especially in a directory full of files.
+    let mut bytes = String::new();
+    for word in words {
+        if *word==b"kind:image" || *word==b"kind:doc" {
+            if attr & (16|1024)!=0 {return false;}
+            let suffix=match lower.iter().rposition(|c|*c==46) {
+                Some(i)=>&lower[i+1..],
+                None=>return false,
+            };
+            let formats:&[&str]=if *word==b"kind:image" {
+                &["jpg","jpeg","bmp","png","gif","tiff","tif","webp","heic"]
+            } else {
+                &["txt","md","pdf","doc","docx","odt","rtf","csv","xls","xlsx","ppt","pptx","ods","odp"]
+            };
+            if !formats.iter().any(|ext|ext.as_bytes()==suffix){return false;}
+            continue;
+        }
+        if contains(lower, word) { continue; }
+        if attr & 1024 != 0 {
+            if !contains(b"link", word) { return false; }
+        } else if attr & 16 != 0 {
+            if !contains(b"folder", word) { return false; }
+        } else if !contains(b"bytes", word) {
+            if !word[0].is_ascii_digit() { return false; }
+            if bytes.is_empty() { bytes = size.to_string(); }
+            if !contains(bytes.as_bytes(), word) { return false; }
+        }
+    }
+    true
+}
+
+pub fn select(rows: &Snapshot, skip: usize, take: usize, scope: u8,
+              words: &[&[u8]], out: &mut Vec<u8>) -> usize {
+    if scope == 0 && words.is_empty() {
+        rows.select(skip, take, out);
+        return rows.n;
+    }
+    let mut count = 0;
+    let mut name = Vec::with_capacity(256);
+    let mut lower = Vec::with_capacity(256);
+    for page in &rows.pages {
+        let mut at = 0;
+        name.clear();
+        for _ in 0..page.n {
+            let m = page.decode(&rows.frozen, &mut at, &mut name);
+            let dir = m.2 & 16 != 0;
+            if (scope == 1 && !dir) || (scope == 2 && dir) { continue; }
+            if !matches(&name, m.2, m.0, words, &mut lower) { continue; }
+            if count >= skip && count - skip < take {
+                preview_row(out, &name, m.0, m.1, m.2);
+            }
+            count += 1;
+        }
+    }
+    count
+}

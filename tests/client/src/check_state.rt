@@ -1,0 +1,302 @@
+#![dialect(Rust)]
+// Standalone pure Rattle unit test suite for FolderBrowser state machine (ZERO DLLs!).
+// Exercises generation guards, provisional vs final transitions, double supersession,
+// cancel before/after preview, page boundaries, back/retry, empty dir, Unicode,
+// AND includes an explicit negative control for stale publication!
+mod state;
+
+use state::{
+    BackendEvent, EventOutcome, FolderBrowser, OutCmd, RowKind, ATTR_DIR,
+    MODE_CANCELLED, MODE_CANCELLING, MODE_ERROR, MODE_FAILED, MODE_HIT, MODE_PREVIEW,
+    MODE_QUEUED, MODE_READY, MODE_STALE, MODE_STARTED, MODE_UNCACHED,
+};
+
+fn pack_row(name: &str, size: u64, modified: u64, attrs: u32) -> Vec<u8> {
+    let b = name.as_bytes();
+    let mut out = Vec::with_capacity(24 + b.len());
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&modified.to_le_bytes());
+    out.extend_from_slice(&attrs.to_le_bytes());
+    out.extend_from_slice(b);
+    out
+}
+
+fn make_ev(mode: u64, n: usize, tag: usize, error: u32, payload: Vec<u8>) -> BackendEvent {
+    let h = [mode, n as u64, tag as u64, payload.len() as u64, 1, 0, 0, 1, 0, error as u64, 100];
+    BackendEvent::from_header(&h, payload)
+}
+
+fn test_basic_provisional_final_and_unicode() {
+    let mut b = FolderBrowser::new(64);
+    let cmds = b.open("C:\\synth\\uni".to_string());
+    assert_eq!(b.current_gen, 1);
+    assert!(b.loading);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0], OutCmd::StartAsync { id: 1, path: "C:\\synth\\uni".to_string() });
+
+    // STARTED
+    assert_eq!(b.on_event(&make_ev(MODE_STARTED, 0, 1, 0, Vec::new())), EventOutcome::Acknowledged);
+    assert_eq!(b.row_kind, RowKind::Empty);
+
+    // PREVIEW (provisional rows with Cyrillic, Greek Final Sigma, CJK, 4-byte UTF-8)
+    let mut p = Vec::new();
+    p.extend_from_slice(&pack_row("Файл_тест.txt", 12, 100, 32));
+    p.extend_from_slice(&pack_row("τέλοςς.dat", 34, 200, 32));
+    p.extend_from_slice(&pack_row("文書データ", 0, 300, ATTR_DIR));
+    assert_eq!(b.on_event(&make_ev(MODE_PREVIEW, 3, 1, 0, p)), EventOutcome::UpdatedProvisional);
+    assert_eq!(b.row_kind, RowKind::Provisional);
+    assert!(b.loading);
+    assert_eq!(b.visible_rows.len(), 3);
+    assert_eq!(b.visible_rows[0].name_str(), "Файл_тест.txt");
+    assert_eq!(b.visible_rows[1].name_str(), "τέλοςς.dat");
+    assert!(b.visible_rows[2].is_dir());
+
+    // READY (final sorted rows replace provisional)
+    let mut f = Vec::new();
+    f.extend_from_slice(&pack_row("文書データ", 0, 300, ATTR_DIR));
+    f.extend_from_slice(&pack_row("τέλοςς.dat", 34, 200, 32));
+    f.extend_from_slice(&pack_row("Файл_тест.txt", 12, 100, 32));
+    assert_eq!(b.on_event(&make_ev(MODE_READY, 3, 1, 0, f)), EventOutcome::UpdatedFinal);
+    assert_eq!(b.row_kind, RowKind::Final);
+    assert!(!b.loading);
+    assert!(b.cached);
+    assert_eq!(b.visible_rows[0].name_str(), "文書データ");
+    assert!(!b.has_in_flight());
+
+    // Late duplicate PREVIEW for same gen after Final MUST be discarded!
+    assert_eq!(
+        b.on_event(&make_ev(MODE_PREVIEW, 3, 1, 0, pack_row("late", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(b.row_kind, RowKind::Final);
+}
+
+fn test_double_supersession_and_stale_discard() {
+    let mut b = FolderBrowser::new(64);
+    b.request_stale_on_open = false;
+    let _ = b.open("C:\\A".to_string()); // gen 1
+    assert_eq!(b.on_event(&make_ev(MODE_STARTED, 0, 1, 0, Vec::new())), EventOutcome::Acknowledged);
+    let _ = b.open("C:\\B".to_string()); // gen 2
+    assert_eq!(b.on_event(&make_ev(MODE_STARTED, 0, 2, 0, Vec::new())), EventOutcome::Acknowledged);
+    let _ = b.open("C:\\C".to_string()); // gen 3 (double supersession!)
+    assert_eq!(b.current_gen, 3);
+    assert_eq!(b.on_event(&make_ev(MODE_QUEUED, 0, 3, 0, Vec::new())), EventOutcome::Acknowledged);
+
+    // Stale PREVIEW & READY from gen 1 and gen 2 MUST ALL BE DISCARDED!
+    assert_eq!(
+        b.on_event(&make_ev(MODE_PREVIEW, 1, 1, 0, pack_row("stale_A", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(
+        b.on_event(&make_ev(MODE_READY, 1, 2, 0, pack_row("stale_B", 2, 2, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(b.row_kind, RowKind::Empty);
+    assert!(b.visible_rows.is_empty());
+    assert_eq!(b.stale_discarded, 2);
+
+    // CANCELLED for gen 1 is discarded cleanly (does NOT stop gen 3 loading!)
+    assert_eq!(b.on_event(&make_ev(MODE_CANCELLED, 0, 1, 995, Vec::new())), EventOutcome::DiscardedStale);
+    assert!(b.loading);
+
+    // READY for gen 3 publishes cleanly!
+    assert_eq!(
+        b.on_event(&make_ev(MODE_READY, 1, 3, 0, pack_row("fresh_C", 9, 9, 32))),
+        EventOutcome::UpdatedFinal
+    );
+    assert_eq!(b.row_kind, RowKind::Final);
+    assert_eq!(b.visible_rows[0].name_str(), "fresh_C");
+    assert!(!b.has_in_flight());
+}
+
+fn test_cancel_before_and_after_preview_and_retry_back() {
+    let mut b = FolderBrowser::new(64);
+    b.request_stale_on_open = false;
+    let _ = b.open("C:\\first".to_string()); // gen 1
+    assert_eq!(b.on_event(&make_ev(MODE_READY, 0, 1, 0, Vec::new())), EventOutcome::UpdatedFinal);
+    assert_eq!(b.total_rows, 0); // Empty dir!
+    assert_eq!(b.visible_rows.len(), 0);
+
+    // Navigate to C:\second -> cancel BEFORE preview!
+    let _ = b.open("C:\\second".to_string()); // gen 2
+    assert_eq!(b.cancel_current(), Some(OutCmd::Cancel { id: 2 }));
+    assert_eq!(b.on_event(&make_ev(MODE_CANCELLING, 1, 2, 0, Vec::new())), EventOutcome::Acknowledged);
+    // Even if a raced PREVIEW/READY arrives for gen 2 after cancel_current(), it MUST be discarded!
+    assert_eq!(
+        b.on_event(&make_ev(MODE_PREVIEW, 1, 2, 0, pack_row("raced", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(b.on_event(&make_ev(MODE_CANCELLED, 0, 2, 995, Vec::new())), EventOutcome::Cancelled);
+    assert!(!b.loading && b.can_retry);
+
+    // Retry C:\second (gen 3), let preview arrive, then cancel AFTER preview!
+    let rcmds = b.retry().unwrap();
+    assert_eq!(b.current_gen, 3);
+    assert_eq!(rcmds[0], OutCmd::StartAsync { id: 3, path: "C:\\second".to_string() });
+    assert_eq!(
+        b.on_event(&make_ev(MODE_PREVIEW, 1, 3, 0, pack_row("prov", 1, 1, 32))),
+        EventOutcome::UpdatedProvisional
+    );
+    assert_eq!(b.cancel_current(), Some(OutCmd::Cancel { id: 3 }));
+    assert_eq!(
+        b.on_event(&make_ev(MODE_READY, 1, 3, 0, pack_row("raced_final", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(b.row_kind, RowKind::Provisional);
+
+    // Back returns to C:\first with gen 4!
+    let bcmds = b.back().unwrap();
+    assert_eq!(b.current_gen, 4);
+    assert_eq!(b.current_path, "C:\\first");
+    assert_eq!(bcmds[0], OutCmd::StartAsync { id: 4, path: "C:\\first".to_string() });
+    assert!(b.back().is_none()); // history now empty
+
+    // Missing path FAILED -> can_retry == true
+    let _ = b.open("C:\\missing".to_string()); // gen 5
+    assert_eq!(b.on_event(&make_ev(MODE_FAILED, 0, 5, 2, Vec::new())), EventOutcome::Failed(2));
+    assert_eq!(b.last_error, 2);
+    assert!(b.can_retry);
+
+    // Caller-supplied non-increasing generation rejected with Err(87)
+    assert_eq!(b.open_with_gen("C:\\dup".to_string(), 5), Err(87));
+    assert!(b.open_with_gen("C:\\ok".to_string(), 10).is_ok());
+    assert_eq!(b.current_gen, 10);
+}
+
+fn test_page_boundaries() {
+    let mut b = FolderBrowser::new(4);
+    b.request_stale_on_open = false;
+    let _ = b.open("C:\\paged".to_string()); // gen 1
+    let mut p0 = Vec::new();
+    for i in 0..4usize {
+        p0.extend_from_slice(&pack_row(&format!("f{}", i), i as u64, 1, 32));
+    }
+    assert_eq!(b.on_event(&make_ev(MODE_READY, 10, 1, 0, p0)), EventOutcome::UpdatedFinal);
+    assert_eq!(b.page_offset, 0);
+    assert!(b.page_up().is_none()); // clamped at 0
+
+    // Page down -> offset 4
+    let c1 = b.page_down().unwrap();
+    assert_eq!(c1, OutCmd::ReadPage { skip: 4, take: 4, path: "C:\\paged".to_string() });
+    assert!(b.page_down().is_none()); // awaiting_page blocks overlapping page requests!
+    let mut p1 = Vec::new();
+    for i in 4..8usize {
+        p1.extend_from_slice(&pack_row(&format!("f{}", i), i as u64, 1, 32));
+    }
+    assert_eq!(b.on_event(&make_ev(MODE_HIT, 10, 0, 0, p1)), EventOutcome::UpdatedPage);
+    assert_eq!(b.page_offset, 4);
+    assert_eq!(b.visible_rows[0].name_str(), "f4");
+
+    // Page down -> offset 8 (partial last page: 2 rows of 10!)
+    let c2 = b.page_down().unwrap();
+    assert_eq!(c2, OutCmd::ReadPage { skip: 8, take: 4, path: "C:\\paged".to_string() });
+    let mut p2 = Vec::new();
+    p2.extend_from_slice(&pack_row("f8", 8, 1, 32));
+    p2.extend_from_slice(&pack_row("f9", 9, 1, 32));
+    assert_eq!(b.on_event(&make_ev(MODE_HIT, 10, 0, 0, p2)), EventOutcome::UpdatedPage);
+    assert_eq!(b.page_offset, 8);
+    assert_eq!(b.visible_rows.len(), 2);
+    assert!(b.page_down().is_none()); // clamped at end (8 + 4 >= 10)!
+
+    // Page up -> offset 4 -> offset 0
+    let cu1 = b.page_up().unwrap();
+    assert_eq!(cu1, OutCmd::ReadPage { skip: 4, take: 4, path: "C:\\paged".to_string() });
+    assert_eq!(b.on_event(&make_ev(MODE_HIT, 10, 0, 0, pack_row("f4", 4, 1, 32))), EventOutcome::UpdatedPage);
+    assert_eq!(b.page_offset, 4);
+
+    // Uncached listing disables paging cleanly
+    let _ = b.open("C:\\huge".to_string()); // gen 2
+    assert_eq!(b.on_event(&make_ev(MODE_UNCACHED, 1000, 2, 0, pack_row("h0", 0, 1, 32))), EventOutcome::UpdatedFinal);
+    assert!(!b.cached);
+    assert!(b.page_down().is_none());
+}
+
+fn test_codex_review_regressions() {
+    // Regression 1: Untagged MODE_STALE from open(A) arriving AFTER open(B) MUST NOT overwrite B!
+    let mut b = FolderBrowser::new(64);
+    let _ = b.open("C:\\A".to_string()); // gen 1 + pending_stale [1]
+    let _ = b.open("C:\\B".to_string()); // gen 2 + pending_stale [1, 2]
+    assert_eq!(b.pending_stale_gens.len(), 2);
+    // Stale response for A (untagged: tag == 0!) arrives while current_path == B:
+    assert_eq!(
+        b.on_event(&make_ev(MODE_STALE, 1, 0, 0, pack_row("from_A", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(b.row_kind, RowKind::Empty);
+    assert!(b.visible_rows.is_empty());
+    // Stale response for B (untagged: tag == 0!) arrives next -> matches pending_stale [2] == current_gen (2)!
+    assert_eq!(
+        b.on_event(&make_ev(MODE_STALE, 1, 0, 0, pack_row("from_B", 2, 2, 32))),
+        EventOutcome::UpdatedStale
+    );
+    assert_eq!(b.row_kind, RowKind::Stale);
+    assert_eq!(b.visible_rows[0].name_str(), "from_B");
+    assert!(b.pending_stale_gens.is_empty());
+
+    // Also test A's Op8 returning MODE_ERROR(1168) followed by B's MODE_STALE!
+    let mut b2 = FolderBrowser::new(64);
+    let _ = b2.open("C:\\A2".to_string()); // gen 1
+    let _ = b2.open("C:\\B2".to_string()); // gen 2
+    assert_eq!(b2.on_event(&make_ev(MODE_ERROR, 0, 0, 1168, Vec::new())), EventOutcome::Ignored);
+    assert_eq!(
+        b2.on_event(&make_ev(MODE_STALE, 1, 0, 0, pack_row("from_B2", 3, 3, 32))),
+        EventOutcome::UpdatedStale
+    );
+    assert_eq!(b2.visible_rows[0].name_str(), "from_B2");
+
+    // Regression 2: Cancellation losing to a READY already in transit MUST clear loading (not hang forever!)
+    let mut c = FolderBrowser::new(64);
+    c.request_stale_on_open = false;
+    let _ = c.open("C:\\fast".to_string()); // gen 1
+    assert_eq!(c.cancel_current(), Some(OutCmd::Cancel { id: 1 }));
+    // Backend already sent READY(1) before seeing Op7(1), so no CANCELLED(1) will ever arrive:
+    assert_eq!(
+        c.on_event(&make_ev(MODE_READY, 1, 1, 0, pack_row("raced_ready", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert!(!c.loading, "loading MUST be cleared when cancelled current gen loses to in-transit READY!");
+    assert!(c.can_retry);
+    assert_eq!(c.last_error, 995);
+    assert_eq!(c.row_kind, RowKind::Empty);
+    assert!(!c.has_in_flight());
+
+    // Regression 3: Delayed PREVIEW for same generation after terminal FAILED MUST be refused!
+    let mut d = FolderBrowser::new(64);
+    d.request_stale_on_open = false;
+    let _ = d.open("C:\\fail".to_string()); // gen 1
+    assert_eq!(d.on_event(&make_ev(MODE_FAILED, 0, 1, 1237, Vec::new())), EventOutcome::Failed(1237));
+    assert!(!d.loading && d.can_retry);
+    assert_eq!(
+        d.on_event(&make_ev(MODE_PREVIEW, 1, 1, 0, pack_row("delayed_preview", 1, 1, 32))),
+        EventOutcome::DiscardedStale
+    );
+    assert_eq!(d.row_kind, RowKind::Empty);
+    assert!(d.visible_rows.is_empty());
+}
+
+fn check_no_stale_invariant(allow_stale_bug: bool) -> bool {
+    let mut b = FolderBrowser::new(64);
+    b.request_stale_on_open = false;
+    b.allow_stale_bug = allow_stale_bug;
+    let _ = b.open("C:\\old".to_string()); // gen 1
+    let _ = b.open("C:\\new".to_string()); // gen 2
+    let outcome = b.on_event(&make_ev(MODE_READY, 1, 1, 0, pack_row("stale_old", 1, 1, 32)));
+    // Invariant: superseded gen 1 MUST be discarded, row_kind MUST stay Empty, loading MUST stay true!
+    outcome == EventOutcome::DiscardedStale && b.row_kind == RowKind::Empty && b.visible_rows.is_empty() && b.loading
+}
+
+fn main() {
+    test_basic_provisional_final_and_unicode();
+    test_double_supersession_and_stale_discard();
+    test_cancel_before_and_after_preview_and_retry_back();
+    test_page_boundaries();
+    test_codex_review_regressions();
+
+    // Positive check: production browser satisfies no-stale-publication invariant
+    assert!(check_no_stale_invariant(false));
+    // Negative control: enabling allow_stale_bug MUST fail the exact same invariant check!
+    assert!(!check_no_stale_invariant(true));
+
+    println!("check_state: ALL pure Rattle unit tests + stale-publication negative control PASSED!");
+}

@@ -1,0 +1,47 @@
+// Keep task positions independent of focus / Z order. Each key is
+// (display slot, process and HWND identity, native dispatch index).
+pub fn groups(snapshot: &[(u32, u64, u32)], displays: u32) -> Vec<Vec<u32>> {
+    if displays == 0 { return Vec::new(); }
+    let mut bins = Vec::with_capacity(displays as usize);
+    for _ in 0..displays { bins.push(Vec::with_capacity(snapshot.len() / displays as usize)); }
+    for &(d, id, i) in snapshot {
+        if d < displays && id != 0 { bins[d as usize].push((id, i)); }
+    }
+    let mut result = Vec::with_capacity(bins.len());
+    for mut group in bins {
+        group.sort_unstable();
+        let mut rows = Vec::with_capacity(group.len());
+        for row in group { rows.push(row.1); }
+        result.push(rows);
+    }
+    result
+}
+
+// Clamp after removals before paging. Both directions wrap at the ends.
+pub fn page(n: usize, width: usize, old: usize, step: i32) -> usize {
+    if width == 0 || n == 0 { return 0; }
+    let last = (n - 1) / width;
+    let here = if old > last { last } else { old };
+    if step > 0 { if here == last { 0 } else { here + 1 } }
+    else if step < 0 { if here == 0 { last } else { here - 1 } }
+    else { here }
+}
+
+// Split on one shared boundary, including odd widths and negative origins.
+pub fn half(start: i32, end: i32, right: bool) -> (i32, i32) {
+    let mid = (start as i64 + (end as i64 - start as i64) / 2) as i32;
+    if right { (mid, end-mid) } else { (start, mid-start) }
+}
+
+// Map a normal window's position within the usable desktop, including
+// displays left of or above the primary. Preserve size unless it cannot fit.
+pub fn axis(at: i32, size: i32, start: i32, end: i32, dst: i32, limit: i32) -> (i32, i32) {
+    if size <= 0 || start >= end || dst >= limit { return (at, size); }
+    let space = limit as i64 - dst as i64;
+    if space <= size as i64 { return (dst, space as i32); }
+    let travel = end as i64 - start as i64 - size as i64;
+    let offset = at as i64 - start as i64;
+    if travel <= 0 || offset <= 0 { return (dst, size); }
+    if offset >= travel { return (limit - size, size); }
+    ((dst as i64 + offset * (space - size as i64) / travel) as i32, size)
+}

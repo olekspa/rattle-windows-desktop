@@ -1,0 +1,400 @@
+// One active search root. Offsets into compact per-directory arenas keep a
+// result ID valid until that directory changes. Never keep one handle per file.
+use super::{Flow,Reader,Outcome,Watch,Stamp,stamp,open_dir,inspect,fill,decode_batch,
+            name_at,encode,preview_row,folder_filter};
+use std::cmp::Ordering;
+
+const MAX_ROWS:usize = 250000;
+const MAX_DIRS:usize = 4096;
+const MAX_DATA:usize = 48 * 1024 * 1024;
+type Id = (u32,u32);
+
+struct Entry {
+    size:u64, time:u64, attr:u32,
+    name:u32, lower:u32, key:u32, end:u32, ext:u32,
+}
+
+struct Folder {
+    relative:String, data:Vec<u8>, entries:Vec<Entry>, children:Vec<String>,
+}
+
+fn join(base:&str, leaf:&str)->String {
+    if base.is_empty() {return leaf.to_string();}
+    let mut s=base.to_string();
+    if !s.ends_with("\\") {s.push('\\');}
+    s.push_str(leaf);
+    s
+}
+
+impl Folder {
+    fn raw(&self,e:&Entry)->&[u8] {&self.data[e.name as usize..e.lower as usize]}
+    fn folded(&self,e:&Entry)->&[u8] {&self.data[e.lower as usize..e.key as usize]}
+    fn natural(&self,e:&Entry)->&[u8] {&self.data[e.key as usize..e.end as usize]}
+    fn kind(&self,e:&Entry)->&[u8] {&self.data[e.ext as usize..e.key as usize]}
+}
+
+struct Limits {rows:usize, bytes:usize, dirs:usize, partial:bool}
+
+fn scan(root:&str,relative:String,deep:bool,reader:&mut Reader,limits:&mut Limits)->Result<Folder,u32> {
+    let path=if relative.is_empty(){root.to_string()}else{join(root,&relative)};
+    // Open the final component itself, including when it became a junction.
+    let h=open_dir(&path,0x00200000)?;
+    inspect(&h)?;
+    let f=Flow::sync();
+    let mut folder=Folder{relative,data:Vec::new(),entries:Vec::new(),children:Vec::new()};
+    let prefix=path.encode_utf16().count()+if path.ends_with("\\"){0}else{1};
+    if reader.buf.is_empty(){reader.buf=vec![0;super::BATCH_BYTES];}
+    let mut key=Vec::new();
+    while fill(h.0,&mut reader.buf,&f)? {
+        reader.rows.clear();
+        reader.arena.clear();
+        decode_batch(&reader.buf,&mut reader.arena,&mut reader.rows,&f,(0,0))?;
+        for i in 0..reader.rows.len() {
+            if limits.rows>=MAX_ROWS || limits.bytes>=MAX_DATA {limits.partial=true;return Ok(folder);}
+            let (size,time,attr,_)=reader.rows[i];
+            let raw=name_at(&reader.arena,&reader.rows,i);
+            let name=std::str::from_utf8(raw).map_err(|_|1113u32)?;
+            if prefix+name.encode_utf16().count()>=260 || name.ends_with(".") || name.ends_with(" ") {
+                limits.partial=true;continue;
+            }
+            if deep && attr&16!=0 {
+                if attr&1024!=0 || limits.dirs>=MAX_DIRS {limits.partial=true;}
+                else {folder.children.push(join(&folder.relative,name));limits.dirs+=1;}
+            }
+            let data=&mut folder.data;
+            let start=data.len();
+            data.extend_from_slice(raw);
+            let lower=data.len();
+            if raw.is_ascii(){data.extend_from_slice(raw);data[lower..].make_ascii_lowercase();}
+            else{data.extend_from_slice(name.to_lowercase().as_bytes());}
+            let k=data.len();
+            let mut ext=k;
+            if attr&16==0 {
+                for j in lower+1..k {if data[j]==46 {ext=j+1;}}
+            }
+            key.clear();
+            encode(&data[lower..k],&mut key);
+            data.extend_from_slice(&key);
+            folder.entries.push(Entry{size,time,attr,name:start as u32,lower:lower as u32,
+                                key:k as u32,end:data.len() as u32,ext:ext as u32});
+            limits.rows+=1;
+            limits.bytes+=data.len()-start;
+        }
+    }
+    Ok(folder)
+}
+
+fn compare(folders:&[Folder],a:Id,b:Id,order:u8)->Ordering {
+    let x=&folders[a.0 as usize];
+    let y=&folders[b.0 as usize];
+    let e=&x.entries[a.1 as usize];
+    let f=&y.entries[b.1 as usize];
+    let group=(f.attr&16).cmp(&(e.attr&16));
+    if group!=Ordering::Equal{return group;}
+    let mut cmp=match order&3 {
+        1=>e.time.cmp(&f.time),
+        2=>e.size.cmp(&f.size),
+        3=>x.kind(e).cmp(y.kind(f)),
+        _=>x.natural(e).cmp(y.natural(f)),
+    };
+    if order&4!=0 {cmp=cmp.reverse();}
+    if cmp==Ordering::Equal && order&3!=0 {cmp=x.natural(e).cmp(y.natural(f));}
+    if cmp==Ordering::Equal {cmp=x.raw(e).cmp(y.raw(f));}
+    if cmp==Ordering::Equal {cmp=x.relative.cmp(&y.relative);}
+    cmp
+}
+
+// Sort ties always use ascending natural name, raw name and relative path.
+// Flip the sequence of runs within each group, then repair each run in place.
+fn same_key(folders:&[Folder],a:Id,b:Id,key:u8)->bool {
+    let x=&folders[a.0 as usize];
+    let y=&folders[b.0 as usize];
+    let e=&x.entries[a.1 as usize];
+    let f=&y.entries[b.1 as usize];
+    match key {
+        1=>e.time==f.time,
+        2=>e.size==f.size,
+        3=>x.kind(e)==y.kind(f),
+        _=>x.natural(e)==y.natural(f),
+    }
+}
+
+fn flip(folders:&[Folder],ids:&mut [Id],order:u8) {
+    let mut start=0;
+    while start<ids.len() {
+        let mut end=start+1;
+        while end<ids.len() && same_key(folders,ids[start],ids[end],order&3) {end+=1;}
+        if end-start>1 {ids[start..end].reverse();}
+        start=end;
+    }
+    ids.reverse();
+}
+
+struct Tree {
+    root:String, deep:bool, watch:Option<(Watch,Stamp)>, folders:Vec<Folder>,
+    order:u8, sorted:Vec<Id>, hits:Vec<Id>, scope:u8, query:String, limits:Limits,
+    previous:Option<(u8,String,Vec<Id>)>,
+}
+impl Tree {
+    pub fn new()->Self {
+        Self{root:String::new(),deep:false,watch:None,folders:Vec::new(),order:255,previous:None,
+             sorted:Vec::new(),hits:Vec::new(),scope:255,query:String::new(),
+             limits:Limits{rows:0,bytes:0,dirs:1,partial:false}}
+    }
+    fn build(&mut self,path:&str,deep:bool)->Result<(),u32> {
+        *self=Self::new();
+        let watch=Watch::observe(path,65536,deep)?;
+        let mut reader=Reader::new();
+        let first=scan(path,String::new(),deep,&mut reader,&mut self.limits)?;
+        self.folders.push(first);
+        let mut pos=0;
+        while pos<self.folders.len() && self.limits.rows<MAX_ROWS && self.limits.bytes<MAX_DATA {
+            for i in 0..self.folders[pos].children.len() {
+                let relative=self.folders[pos].children[i].clone();
+                match scan(path,relative,deep,&mut reader,&mut self.limits) {
+                    Ok(folder)=>self.folders.push(folder),
+                    Err(_)=>self.limits.partial=true,
+                }
+            }
+            pos+=1;
+        }
+        if pos<self.folders.len(){self.limits.partial=true;}
+        self.root=path.to_string();
+        self.deep=deep;
+        self.watch=Some(watch);
+        Ok(())
+    }
+    // Watch names are used ONLY to select already enumerated parents. Unknown
+    // parents, changes to topology and notification loss require a new walk.
+    fn refresh(&mut self)->Result<u64,u32> {
+        let (watch,before)=self.watch.as_mut().ok_or(1022u32)?;
+        let after=stamp(&self.root)?;
+        if before.0!=after.0 {return Err(1022);}
+        let events=match watch.poll()? {
+            None=>{if before.1!=after.1{return Err(1022);}return Ok(2);}
+            Some(e)=>e,
+        };
+        if self.limits.partial {return Err(1022);}
+        *before=after;
+        let mut dirty=vec![false;self.folders.len()];
+        for (_,name) in events {
+            let mut cut=0;
+            for (i,c) in name.as_bytes().iter().enumerate(){if *c==92{cut=i;}}
+            let parent=&name[..cut];
+            let pos=self.folders.iter().position(|d| d.relative==parent).ok_or(1022u32)?;
+            dirty[pos]=true;
+        }
+        let mut reader=Reader::new();
+        for i in 0..dirty.len() {
+            if !dirty[i]{continue;}
+            let old=&self.folders[i];
+            self.limits.bytes-=old.data.len();
+            self.limits.rows-=old.entries.len();
+            self.limits.dirs-=old.children.len();
+            let new=scan(&self.root,old.relative.clone(),self.deep,&mut reader,&mut self.limits)?;
+            if old.children!=new.children || self.limits.partial {return Err(1022);}
+            self.folders[i]=new;
+        }
+        // Only the rescanned folders lost their row IDs. Keep the untouched
+        // runs in order and merge in the updated rows instead of sorting the tree.
+        if self.order!=255 {
+            let mut changed=Vec::new();
+            for i in 0..dirty.len() {
+                if dirty[i] {
+                    for j in 0..self.folders[i].entries.len(){changed.push((i as u32,j as u32));}
+                }
+            }
+            let folders=&self.folders;
+            let order=self.order;
+            changed.sort_unstable_by(|a,b|compare(folders,*a,*b,order));
+            let mut merged=Vec::with_capacity(self.limits.rows);
+            let mut k=0;
+            for &id in &self.sorted {
+                if dirty[id.0 as usize] {continue;}
+                while k<changed.len() && compare(folders,changed[k],id,order)==Ordering::Less {
+                    merged.push(changed[k]);
+                    k+=1;
+                }
+                merged.push(id);
+            }
+            merged.extend_from_slice(&changed[k..]);
+            self.sorted=merged;
+            self.previous=None;
+            self.scope=255;
+        }
+        Ok(3)
+    }
+    fn select(&mut self,order:u8,scope:u8,query:String) {
+        if self.order!=order {
+            if self.sorted.is_empty() {
+                for i in 0..self.folders.len(){
+                    for j in 0..self.folders[i].entries.len(){self.sorted.push((i as u32,j as u32));}
+                }
+            }
+            let folders=&self.folders;
+            if self.order^order==4 {
+                let mut boundary=0;
+                while boundary<self.sorted.len() {
+                    let id=self.sorted[boundary];
+                    if folders[id.0 as usize].entries[id.1 as usize].attr&16==0 {break;}
+                    boundary+=1;
+                }
+                flip(folders,&mut self.sorted[..boundary],order);
+                flip(folders,&mut self.sorted[boundary..],order);
+            } else {
+                self.sorted.sort_unstable_by(|a,b|compare(folders,*a,*b,order));
+            }
+            self.previous=None;
+            self.order=order;
+            self.scope=255;
+        }
+        if self.scope==scope && self.query==query {return;}
+        // Keep one previous hit vector. Restoring a search after inspecting
+        // a file must not reuse IDs from another root, order or generation.
+        if let Some((prior,text,ids))=self.previous.take() {
+            if prior==scope && text==query {
+                self.previous=Some((self.scope,std::mem::replace(&mut self.query,query),
+                                    std::mem::replace(&mut self.hits,ids)));
+                self.scope=scope;
+                return;
+            }
+        }
+        let exact=query.starts_with("=") && query.len()>1;
+        let mut words=Vec::new();
+        for word in query.as_bytes().split(|c|*c<=32){if !word.is_empty(){words.push(word);}}
+        // A completed kind token or a second term that matches a parent can
+        // broaden the result. In those cases start with the full ordering.
+        let narrow=self.scope==scope && !self.query.is_empty() && !query.starts_with("=") &&
+                   !query.contains("kind:") &&
+                   (!self.deep || words.len()<=1 || self.query.trim().contains(" ")) &&
+                   query.as_bytes().starts_with(self.query.as_bytes());
+        if self.scope!=255 && !narrow && !self.query.is_empty() && self.hits.len()<=8192 {
+            self.previous=Some((self.scope,self.query.clone(),std::mem::replace(&mut self.hits,Vec::new())));
+        }
+        // Match uses the ascending natural-name order, files only. Lower
+        // bound skips the directory prefix and all preceding filenames.
+        // Numeric spellings may compare equal, so recheck the folded bytes.
+        let mut n=0;
+        let len=if narrow {self.hits.len()} else {self.sorted.len()};
+        let mut start=0;
+        let mut needle=Vec::new();
+        if exact && order==0 && scope==2 {
+            encode(&query.as_bytes()[1..],&mut needle);
+            let mut high=len;
+            while start<high {
+                let mid=(start+high)/2;
+                let id=self.sorted[mid];
+                let d=&self.folders[id.0 as usize];
+                let e=&d.entries[id.1 as usize];
+                if e.attr&16!=0 || d.natural(e)<needle.as_slice() {start=mid+1;}
+                else {high=mid;}
+            }
+        }
+        let mut local_terms=Vec::new();
+        if self.deep && !exact && words.len()>1 {
+            // Compute folder-word matches once per directory, outside the row loop.
+            for d in &self.folders {
+                let path=d.relative.to_lowercase();
+                let mut remaining=Vec::new();
+                for &word in &words {
+                    if !folder_filter::contains(path.as_bytes(),word) {remaining.push(word);}
+                }
+                local_terms.push(remaining);
+            }
+        }
+        for i in start..len {
+            let id=if narrow {self.hits[i]} else {self.sorted[i]};
+            let d=&self.folders[id.0 as usize];
+            let e=&d.entries[id.1 as usize];
+            let dir=e.attr&16!=0;
+            if (scope==1 && !dir) || (scope==2 && dir){continue;}
+            if !needle.is_empty() && d.natural(e)!=needle.as_slice() {break;}
+            let terms=if local_terms.is_empty(){&words}else{&local_terms[id.0 as usize]};
+            let matched=if exact { d.folded(e)==&query.as_bytes()[1..] }
+                else {terms.is_empty() || folder_filter::matches_lower(d.folded(e),e.attr,e.size,terms)};
+            if matched {
+                if n<self.hits.len(){self.hits[n]=id;}else{self.hits.push(id);}
+                n+=1;
+            }
+        }
+        self.hits.truncate(n);
+        self.scope=scope;
+        self.query=query;
+    }
+    pub fn request(&mut self,extra:&[u8],skip:usize,take:usize,force:bool,out:&mut Vec<u8>)->Result<Outcome,u32> {
+        if extra.is_empty() || extra[0]&64!=0 || extra[0]&3==3 || take==0 || take>64{return Err(87);}
+        // Extended packets request the page containing an exact relative path.
+        // This is only a lookup in hits. Never open a path supplied as an anchor.
+        let anchored=extra[0]&128!=0;
+        let flags=extra[0]&63;
+        let deep=flags&4!=0;
+        let end=extra[1..].iter().position(|b|*b==0).ok_or(87u32)?+1;
+        let tail=&extra[end+1..];
+        let cut=if anchored {tail.iter().position(|b|*b==0).ok_or(87u32)?} else {tail.len()};
+        let anchor=if anchored {&tail[cut+1..]} else {&tail[cut..]};
+        if end<4 || end>1041 || cut>1040 || extra[2]!=58 || extra[3]!=92 ||
+           !extra[1].is_ascii_alphabetic() || tail[..cut].contains(&0) ||
+           (anchored && (anchor.is_empty() || anchor.len()>1040 || anchor.contains(&0))) {return Err(87);}
+        let path=std::str::from_utf8(&extra[1..end]).map_err(|_|1113u32)?;
+        let query=std::str::from_utf8(&tail[..cut]).map_err(|_|1113u32)?.to_lowercase();
+        let mut mode=1;
+        if !force && self.root==path && self.deep==deep {
+            mode=self.refresh().unwrap_or(1);
+        }
+        // A completed notification may describe only the first half of a
+        // burst. Drain queued completions before publishing any page.
+        if mode==1 {self.build(path,deep)?;}
+        if mode!=2 {
+            for attempt in 0..5 {
+                let update=self.refresh().unwrap_or(1);
+                if update==2 {break;}
+                if attempt==4 {self.watch=None;return Err(1022);}
+                if update==1 {self.build(path,deep)?;mode=1;}
+            }
+        }
+        self.select(flags>>3,flags&3,query);
+        let count=self.hits.len();
+        let mut skip=skip;
+        if anchored {
+            let split=anchor.iter().rposition(|b|*b==92);
+            let parent=match split {Some(i)=>&anchor[..i],None=>&anchor[..0]};
+            let name=match split {Some(i)=>&anchor[i+1..],None=>anchor};
+            for i in 0..count {
+                let id=self.hits[i];
+                let d=&self.folders[id.0 as usize];
+                if d.relative.as_bytes()==parent && d.raw(&d.entries[id.1 as usize])==name {
+                    skip=i/take*take;
+                    break;
+                }
+            }
+            if skip>=count {skip=0;}
+        }
+        for i in skip..(skip+take).min(count) {
+            let id=self.hits[i];
+            let d=&self.folders[id.0 as usize];
+            let e=&d.entries[id.1 as usize];
+            let name=std::str::from_utf8(d.raw(e)).map_err(|_|1113u32)?;
+            preview_row(out,join(&d.relative,name).as_bytes(),e.size,e.time,e.attr);
+        }
+        Ok((mode,count,(self.limits.partial as usize) + if anchored {2*(skip+1)} else {0}))
+    }
+}
+
+// Opening a match's parent uses a flat view. Keep the watched recursive
+// snapshot alive so Back can reconcile edits without another full scan.
+pub struct Index {
+    deep:Tree,
+    flat:Tree,
+}
+impl Index {
+    pub fn new()->Self {
+        Self{deep:Tree::new(),flat:Tree::new()}
+    }
+    pub fn request(&mut self,extra:&[u8],skip:usize,take:usize,force:bool,out:&mut Vec<u8>)->Result<Outcome,u32> {
+        if !extra.is_empty() && extra[0]&4!=0 {
+            self.deep.request(extra,skip,take,force,out)
+        } else {
+            self.flat.request(extra,skip,take,force,out)
+        }
+    }
+}

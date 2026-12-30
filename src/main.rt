@@ -1,0 +1,395 @@
+#![dialect(Rust)]
+mod search;
+mod apps;
+mod taskbar;
+mod folders;
+mod rows;
+
+use search::{Entry, matches, move_to};
+
+// All buffers are copied during the call. Only the UI thread owns catalog snapshots.
+// The worker publishes a complete candidate to that thread. desk_load adopts it.
+unsafe extern "C" {
+    fn desk_open() -> i32;
+    fn desk_count() -> u32;
+    fn desk_load(tab: u32, refresh: u32) -> u32;
+    fn desk_text(index: u32, words: *mut u16, size: u32) -> u32;
+    fn desk_id(index: u32) -> u64;
+    fn desk_show(indices: *const u32, len: u32, current: u32);
+    fn desk_next() -> i32;
+    fn desk_selection() -> u32;
+    fn desk_duplicate(index: u32);
+    fn desk_run(index: u32, keep_open: u32) -> i32;
+    fn desk_collect(total: *mut u32) -> u32;
+    fn desk_task(index: u32, display: *mut u32) -> u64;
+    fn desk_width(display: u32, page: *mut u32, step: *mut i32) -> u32;
+    fn desk_publish(display: u32, rows: *const u32, count: u32, page: u32);
+    fn desk_min_restore(index: u32);
+    fn desk_max_restore(index: u32);
+    fn desk_bounds(index: u32, coords: *mut i32, tiling: u32) -> i32;
+    fn desk_move(index: u32, x: i32, y: i32, width: i32, height: i32);
+    fn desk_clear();
+    fn desk_minimize();
+    fn desk_close();
+    fn desk_strip(enabled: u32) -> u32;
+    fn desk_scope(enabled: u32);
+    fn desk_app_key(index: u32, buf: *mut u16, cap: u32, flags: *mut u32) -> u32;
+    fn desk_app_version() -> u64;
+    fn desk_alias_key(index: u32, buf: *mut u16, cap: u32) -> u32;
+    fn desk_pin(index: u32) -> i32;
+    fn desk_view(scope: u32);
+    fn desk_recent(index:u32)->u32;
+}
+const QUERY: u32 = 0xffffffff;
+
+fn text(i: u32) -> Vec<u16> {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { desk_text(i, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert!(n <= buf.len());
+    buf[..n].to_vec()
+}
+
+fn load(tab: u32, force: bool) -> Vec<Entry> {
+    let count = unsafe { desk_load(tab, if force { 1 } else { 0 }) };
+    catalog(count)
+}
+
+fn catalog(count: u32) -> Vec<Entry> {
+    let mut data = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        data.push(Entry { id: unsafe { desk_id(i) }, title: text(i), detail: text(i | 0x80000000) });
+    }
+    data
+}
+
+fn selected(rows: &[u32]) -> Option<u32> {
+    let pos = unsafe { desk_selection() } as usize;
+    if pos < rows.len() { Some(rows[pos]) } else { None }
+}
+
+fn app_list(data: &mut [Entry]) -> Vec<apps::App> {
+    let mut list = Vec::with_capacity(data.len());
+    for i in 0..data.len() {
+        let mut key = [0u16; 260];
+        let mut flags = 0u32;
+        let n = unsafe { desk_app_key(i as u32, key.as_mut_ptr(), 260, &mut flags) };
+        assert!(n <= 260);
+        let mut app = apps::App::new(key[..n as usize].to_vec(), flags);
+        if flags & 4 != 0 {
+            let count = unsafe { desk_alias_key(i as u32, key.as_mut_ptr(), 260) };
+            assert!(count <= 260);
+            app.link = key[..count as usize].to_vec();
+        }
+        list.push(app);
+        data[i].id = i as u64;
+    }
+    apps::join(&mut list, data);
+    list
+}
+
+struct Applications {
+    version: Option<u64>,
+    data: Vec<Entry>,
+    list: Vec<apps::App>,
+}
+
+impl Applications {
+    fn adopt(&mut self, count: u32) {
+        let version = unsafe { desk_app_version() };
+        if self.version != Some(version) || self.data.len() != count as usize {
+            self.data = catalog(count);
+            self.list = app_list(&mut self.data);
+            self.version = Some(version);
+        }
+    }
+}
+
+fn collect_bars() -> Vec<Vec<u32>> {
+    let mut count = 0u32;
+    let displays = unsafe { desk_collect(&mut count) };
+    let mut snapshot = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let mut display = 0u32;
+        let id = unsafe { desk_task(index, &mut display) };
+        snapshot.push((display, id, index));
+    }
+    taskbar::groups(&snapshot, displays)
+}
+
+fn render_bars(groups: &[Vec<u32>]) {
+    for d in 0..groups.len() as u32 {
+        let rows = &groups[d as usize];
+        let mut old = 0u32;
+        let mut step = 0i32;
+        let width = unsafe { desk_width(d, &mut old, &mut step) };
+        let p = taskbar::page(rows.len(), width as usize, old as usize, step);
+        unsafe { desk_publish(d, rows.as_ptr(), rows.len() as u32, p as u32); }
+    }
+}
+
+fn next_event(groups: &mut Vec<Vec<u32>>) -> i32 {
+    loop {
+        let event = unsafe { desk_next() };
+        if event != 32 && event != 36 { return event; }
+        // Page changes use the same native snapshot. Window and display
+        // changes invalidate both sides together via the full refresh event.
+        if event == 32 { *groups = collect_bars(); }
+        render_bars(groups);
+        std::alloc::release_kept();
+    }
+}
+
+fn next_screen(index: u32) {
+    let mut a = [0i32; 12];
+    if unsafe { desk_bounds(index, a.as_mut_ptr(), 0) } != 0 {
+        let x = taskbar::axis(a[0], a[2], a[4], a[6], a[8], a[10]);
+        let y = taskbar::axis(a[1], a[3], a[5], a[7], a[9], a[11]);
+        unsafe { desk_move(index, x.0, y.0, x.1, y.1); }
+    }
+}
+
+fn main() {
+    if unsafe { desk_open() } == 0 { return; }
+    let mut browser = folders::Folders::new();
+    let mut tab = 0u32;
+    let mut data = load(tab, false);
+    let mut query = Vec::new();
+    let mut rows = Vec::new();
+    let mut keep = None;
+    let mut width = 0usize;
+    let mut local = false;
+    let mut applications = Applications { version: None, data: Vec::new(), list: Vec::new() };
+    let mut groups = Vec::new();
+    let mut scope = 0u32;
+    let mut filter = true;
+    let mut pos = 0usize;
+    loop {
+        if filter {
+            if browser.active() {
+                // The child filtered before pagination. Keep its order and avoid
+                // copying and normalizing the 64 display labels again.
+                rows.clear();
+                for i in 0..unsafe { desk_count() } { rows.push(i); }
+                pos = 0;
+            } else {
+                let items = if tab == 1 { &applications.data } else { &data };
+                rows = if tab == 1 { apps::matches(&applications.list, items, &query, if scope==4 {0}else{scope}) }
+                       else { matches(items, &query) };
+                if tab==1 && scope==4 {
+                    rows.retain(|i|unsafe {desk_recent(*i)}!=0);
+                    rows.sort_unstable_by_key(|i| unsafe {desk_recent(*i)});
+                }
+                pos = move_to(items, &rows, keep);
+            }
+            keep = None;
+            filter = false;
+            std::alloc::release_kept();
+        }
+        unsafe { desk_show(rows.as_ptr(), rows.len() as u32, pos as u32); }
+        let event = next_event(&mut groups);
+        if event == 0 { break; }
+        pos = unsafe { desk_selection() } as usize;
+        if pos >= rows.len() { pos = 0; }
+        match event {
+            1 => {
+                query = text(QUERY);
+                browser.search(&query);
+                filter = true;
+            }
+            2 | 7 => {
+                if let Some(i) = selected(&rows) {
+                    if event == 2 && tab == 2 && browser.enter(i) {
+                        unsafe { desk_clear(); }
+                        query.clear();
+                        data.clear();
+                        filter = true;
+                    } else if unsafe { desk_run(i, if event == 7 { 1 } else { 0 }) } == 0 && tab == 0 {
+                        data = load(tab, false);
+                        filter = true;
+                    }
+                }
+            }
+            3 => {
+                if query.is_empty() && browser.active() {
+                    if browser.up() { data.clear(); query=browser.query(); }
+                    else { data = load(2, false); }
+                    filter = true;
+                } else if query.is_empty() { unsafe { desk_minimize(); } }
+                else {
+                    unsafe { desk_clear(); }
+                    query.clear();
+                    browser.search(&query);
+                    filter = true;
+                }
+            }
+            29 | 30 | 31 => {
+                if tab == 0 {
+                    if let Some(i) = selected(&rows) {
+                        if event == 29 { unsafe { desk_min_restore(i); } }
+                        else if event == 31 { unsafe { desk_max_restore(i); } }
+                        else { next_screen(i); }
+                    }
+                }
+            }
+            27 => {
+                if tab == 1 {
+                    scope = if scope==4 {0}else{(scope + 1) % 4};
+                    unsafe { desk_view(scope); }
+                    filter = true;
+                }
+            }
+            48 | 49 | 50 => {
+                browser.leave();
+                tab = 2;
+                data = load(2, false);
+                unsafe { desk_clear(); }
+                query.clear();
+                if browser.enter(0x80000000 | (event as u32 - 48)) { data.clear(); }
+                filter = true;
+            }
+            51 | 52 => {
+                if tab == 0 {
+                    if let Some(i) = selected(&rows) {
+                        let mut a = [0i32; 12];
+                        if unsafe { desk_bounds(i, a.as_mut_ptr(), 1) } != 0 {
+                            let x = taskbar::half(a[4], a[6], event == 52);
+                            unsafe { desk_move(i, x.0, a[5], x.1, a[7]-a[5]); }
+                        }
+                    }
+                }
+            }
+            53 => {
+                if browser.active() {
+                    if let Some(i) = selected(&rows) { unsafe { desk_duplicate(i); } }
+                }
+            }
+            55 => {
+                if tab == 2 && browser.enter(0xffffffff) {
+                    unsafe { desk_clear(); }
+                    query.clear();
+                    data.clear();
+                    filter = true;
+                }
+            }
+            56 | 57 => {
+                if (event==56 && browser.reveal()) || (event==57 && browser.compare_names()) {
+                    query=browser.query();
+                    filter=true;
+                }
+            }
+            58 => {
+                if tab==1 {
+                    scope=if scope==4 {0} else {4};
+                    unsafe {desk_view(scope);}
+                    filter=true;
+                }
+            }
+            54 => {
+                if tab == 1 {
+                    scope = if scope == 1 { 0 } else { 1 };
+                    unsafe { desk_view(scope); }
+                    filter = true;
+                }
+            }
+            40 | 41 | 42 | 43 | 44 => {
+                browser.options(event as u32 - 40);
+                filter = true;
+            }
+            45 | 46 => {
+                if browser.active() {
+                    if event == 45 {
+                        unsafe { desk_clear(); }
+                        query.clear();
+                        if !browser.back() { data = load(2, false); }
+                        query=browser.query();
+                        filter = true;
+                    } else if browser.next() {
+                        query=browser.query();
+                        filter = true;
+                    }
+                }
+            }
+            33 => {
+                browser.cycle();
+                filter = true;
+            }
+            28 => {
+                if tab == 1 {
+                    if let Some(i) = selected(&rows) {
+                        let state = unsafe { desk_pin(i) };
+                        if state >= 0 {
+                            applications.adopt(unsafe { desk_count() });
+                            keep = Some(i as u64);
+                            filter = true;
+                        }
+                    }
+                }
+            }
+            4 | 5 | 26 => {
+                if event == 26 && tab == 0 {
+                    local = !local;
+                    unsafe { desk_scope(if local { 1 } else { 0 }); }
+                }
+                // Preserve the highlighted window by identity as other windows close or change Z order.
+                if tab == 0 {
+                    if let Some(i) = selected(&rows) { keep = Some(data[i as usize].id); }
+                }
+                if tab == 1 {
+                    // The native snapshot may already have changed. Recover the
+                    // selection through the previous Rattle catalog's full key.
+                    let key = match selected(&rows) {
+                        Some(i) => applications.list[i as usize].key.clone(),
+                        None => Vec::new(),
+                    };
+                    applications.adopt(unsafe { desk_load(tab, if event == 4 { 1 } else { 0 }) });
+                    keep = apps::identity(&applications.list, &key);
+                } else if browser.active() {
+                    browser.request(true);
+                    data.clear();
+                } else { data = load(tab, event == 4); }
+                filter = true;
+            }
+            6 => {
+                if browser.finish() { filter = true; }
+            }
+            8 | 9 => {
+                if browser.page(event == 9) { filter = true; }
+            }
+            20 => {
+                browser.leave();
+                if width == 0 {
+                    unsafe { desk_clear(); }
+                    query.clear();
+                    if tab != 0 { tab = 0; data = load(0, false); }
+                    else if let Some(i) = selected(&rows) { keep = Some(data[i as usize].id); }
+                    width = unsafe { desk_strip(1) } as usize;
+                    filter = true;
+                } else {
+                    width = unsafe { desk_strip(0) } as usize;
+                }
+            }
+            21 | 22 | 23 | 24 => { pos = search::step(rows.len(), pos, width, event); }
+            25 => { width = unsafe { desk_strip(1) } as usize; }
+            10 | 11 | 12 | 34 | 35 => {
+                if width != 0 { width = unsafe { desk_strip(0) } as usize; }
+                browser.leave();
+                if event >= 34 {
+                    // Entering from another display starts a fresh search.
+                    // Ordinary tab switches keep sharing the query.
+                    tab = (event - 34) as u32;
+                    unsafe { desk_clear(); }
+                    if tab == 1 { scope = 0; }
+                } else { tab = (event - 10) as u32; }
+                if tab == 1 {
+                    data.clear();
+                    applications.adopt(unsafe { desk_load(tab, 0) });
+                    unsafe { desk_view(scope); }
+                } else { data = load(tab, false); }
+                query = text(QUERY);
+                filter = true;
+            }
+            _ => {}
+        }
+    }
+    unsafe { desk_close(); }
+}
